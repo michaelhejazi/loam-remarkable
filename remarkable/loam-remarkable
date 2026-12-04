@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""CLI wrapper (`loam remarkable <subcommand>`) talking to the reMarkable plugin server."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlencode
+
+
+def _plugin_enabled() -> bool:
+    inst = Path.home() / "plugins" / "installed.json"
+    if not inst.is_file():
+        return True
+    try:
+        data = json.loads(inst.read_text(encoding="utf-8"))
+        return bool((data.get("on") or {}).get("remarkable", False))
+    except (OSError, ValueError):
+        return True
+
+
+def _base_url() -> str:
+    env = (os.environ.get("LOAM_PLUGIN_URL") or "").rstrip("/")
+    if env:
+        return env
+    ports_file = Path.home() / ".local" / "state" / "loam" / "plugins" / "ports.json"
+    if ports_file.is_file():
+        data = json.loads(ports_file.read_text(encoding="utf-8"))
+        ports = data.get("ports") if isinstance(data.get("ports"), dict) else data
+        p = ports.get("remarkable") if isinstance(ports, dict) else None
+        if isinstance(p, int) and p > 0:
+            return f"http://127.0.0.1:{p}"
+    raise RuntimeError("reMarkable plugin server port is not registered. Is the remarkable plugin enabled?")
+
+
+def _call(method: str, path: str, body: dict | None = None) -> dict:
+    url = f"{_base_url()}{path}"
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    headers = {"Accept": "application/json", "X-Loam-Agent": os.environ.get("LOAM_AGENT") or "cli"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=300) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            err = json.loads(raw).get("error") or raw
+        except ValueError:
+            err = raw
+        raise RuntimeError(f"HTTP {exc.code}: {err}") from None
+
+
+def main(argv: list[str] | None = None) -> int:
+    if not _plugin_enabled() and not os.environ.get("LOAM_PLUGIN_URL"):
+        print("The remarkable plugin is turned off. Turn it on in Settings › Plugins › reMarkable.", file=sys.stderr)
+        return 1
+
+    ap = argparse.ArgumentParser(prog="loam remarkable", description="Work with your reMarkable tablet")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Show pairing, model, folders, and sync status")
+
+    p_ls = sub.add_parser("list", help="List folders and documents")
+    p_ls.add_argument("folder", nargs="?", default="")
+    p_ls.add_argument("--recursive", "-r", action="store_true")
+    p_ls.add_argument("--trash", action="store_true")
+
+    p_sr = sub.add_parser("search", help="Search documents and folders")
+    p_sr.add_argument("query")
+    p_sr.add_argument("--trash", action="store_true")
+
+    p_rd = sub.add_parser("read", help="Read a document or notebook")
+    p_rd.add_argument("doc")
+    p_rd.add_argument("--pages", default=None)
+    p_rd.add_argument("--no-images", action="store_true")
+    p_rd.add_argument("--no-transcribe", action="store_true")
+    p_rd.add_argument("--include-text", action="store_true")
+    p_rd.add_argument("--only-annotated", action="store_true")
+
+    p_an = sub.add_parser("annotations", help="Extract all annotations across an entire document")
+    p_an.add_argument("doc")
+    p_an.add_argument("--no-transcribe", action="store_true")
+    p_an.add_argument("--include-images", action="store_true")
+
+    p_ex = sub.add_parser("export", help="Export a document (pdf, png, markdown, or original)")
+    p_ex.add_argument("doc")
+    p_ex.add_argument("--format", "-f", choices=["pdf", "png", "markdown", "original"], default="pdf")
+    p_ex.add_argument("--pages", default=None)
+    p_ex.add_argument("--output", "-o", default=None, help="Vault-relative output path")
+    p_ex.add_argument("--no-transcribe", action="store_true")
+
+    p_pr = sub.add_parser("prepare", help="Dry-run typeset an EPUB or map a PDF without uploading")
+    p_pr.add_argument("path")
+    p_pr.add_argument("--title", default="")
+    p_pr.add_argument("--author", default="")
+    p_pr.add_argument("--model", choices=["paper_pro", "rm2"], default=None)
+
+    p_up = sub.add_parser("upload", help="Upload a PDF or EPUB (EPUBs are typeset by default)")
+    p_up.add_argument("path", help="Vault-relative or absolute path to a .pdf or .epub file")
+    p_up.add_argument("--folder", default="")
+    p_up.add_argument("--name", default=None)
+    p_up.add_argument("--title", default="")
+    p_up.add_argument("--author", default="")
+    p_up.add_argument("--no-typeset", action="store_true", help="Upload raw .epub without typesetting")
+    p_up.add_argument("--tag", action="append", default=[])
+    p_up.add_argument("--sync-to-vault", action="store_true")
+
+    p_mk = sub.add_parser("mkdir", help="Create a folder path")
+    p_mk.add_argument("path")
+
+    p_rn = sub.add_parser("rename", help="Rename a document or folder")
+    p_rn.add_argument("doc")
+    p_rn.add_argument("name")
+
+    p_mv = sub.add_parser("move", help="Move a document or folder (or restore from Trash)")
+    p_mv.add_argument("doc")
+    p_mv.add_argument("folder")
+
+    p_tg = sub.add_parser("tag", help="Add/remove document/page tags or star/unstar")
+    p_tg.add_argument("doc")
+    p_tg.add_argument("--add", action="append", default=[])
+    p_tg.add_argument("--remove", action="append", default=[])
+    p_tg.add_argument("--star", action="store_true")
+    p_tg.add_argument("--unstar", action="store_true")
+    p_tg.add_argument("--page", type=int, default=None)
+    p_tg.add_argument("--add-page-tag", action="append", default=[])
+    p_tg.add_argument("--remove-page-tag", action="append", default=[])
+
+    p_sp = sub.add_parser("set-page", help="Set cPages.lastOpened to a 1-based page")
+    p_sp.add_argument("doc")
+    p_sp.add_argument("page", type=int)
+
+    p_dl = sub.add_parser("delete", help="Delete a document or folder")
+    p_dl.add_argument("doc")
+    p_dl.add_argument("--permanent", action="store_true")
+    p_dl.add_argument("--owner-approved", action="store_true")
+
+    p_sy = sub.add_parser("sync", help="Trigger an immediate sync (or sync one document to the vault)")
+    p_sy.add_argument("doc", nargs="?", default=None)
+    p_sy.add_argument("--no-force", action="store_true")
+
+    p_tp = sub.add_parser("test-place", help="Run/verify the cPages.lastOpened live proof")
+    p_tp.add_argument("action", choices=["write", "verify", "restore", "set_fallback"])
+    p_tp.add_argument("--doc", default=None)
+    p_tp.add_argument("--page", type=int, default=None)
+    p_tp.add_argument("--disable-fallback", action="store_true")
+
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "status":
+            out = _call("GET", "/agent/status")
+        elif args.cmd == "list":
+            qs = {}
+            if args.folder:
+                qs["folder"] = args.folder
+            if args.recursive:
+                qs["recursive"] = "1"
+            if args.trash:
+                qs["include_trash"] = "1"
+            out = _call("GET", "/agent/list" + (f"?{urlencode(qs)}" if qs else ""))
+        elif args.cmd == "search":
+            qs = {"q": args.query}
+            if args.trash:
+                qs["include_trash"] = "1"
+            out = _call("GET", f"/agent/search?{urlencode(qs)}")
+        elif args.cmd == "read":
+            out = _call("POST", "/agent/read", {
+                "doc": args.doc,
+                "pages": args.pages,
+                "include_images": not args.no_images,
+                "transcribe": not args.no_transcribe,
+                "include_text": args.include_text,
+                "only_annotated": args.only_annotated,
+            })
+        elif args.cmd == "annotations":
+            out = _call("POST", "/agent/annotations", {
+                "doc": args.doc,
+                "transcribe": not args.no_transcribe,
+                "include_images": args.include_images,
+            })
+        elif args.cmd == "export":
+            out = _call("POST", "/agent/export", {
+                "doc": args.doc,
+                "format": args.format,
+                "pages": args.pages,
+                "output_path": args.output,
+                "transcribe": not args.no_transcribe,
+            })
+        elif args.cmd == "prepare":
+            out = _call("POST", "/agent/prepare", {
+                "path": args.path,
+                "title": args.title,
+                "author": args.author,
+                "device_model": args.model,
+            })
+        elif args.cmd == "upload":
+            payload: dict = {
+                "path": args.path,
+                "folder": args.folder,
+                "name": args.name,
+                "title": args.title,
+                "author": args.author,
+                "tags": args.tag or None,
+                "sync_to_vault": args.sync_to_vault,
+            }
+            if args.no_typeset:
+                payload["typeset"] = False
+            out = _call("POST", "/agent/upload", payload)
+        elif args.cmd == "mkdir":
+            out = _call("POST", "/agent/mkdir", {"path": args.path})
+        elif args.cmd == "rename":
+            out = _call("POST", "/agent/rename", {"doc": args.doc, "name": args.name})
+        elif args.cmd == "move":
+            out = _call("POST", "/agent/move", {"doc": args.doc, "folder": args.folder})
+        elif args.cmd == "tag":
+            payload = {
+                "doc": args.doc,
+                "add": args.add or None,
+                "remove": args.remove or None,
+                "page": args.page,
+                "add_page_tags": args.add_page_tag or None,
+                "remove_page_tags": args.remove_page_tag or None,
+            }
+            if args.star:
+                payload["starred"] = True
+            elif args.unstar:
+                payload["starred"] = False
+            out = _call("POST", "/agent/tag", payload)
+        elif args.cmd == "set-page":
+            out = _call("POST", "/agent/set-page", {"doc": args.doc, "page": args.page})
+        elif args.cmd == "delete":
+            out = _call("POST", "/agent/delete", {
+                "doc": args.doc,
+                "permanent": args.permanent,
+                "owner_approved": args.owner_approved,
+            })
+        elif args.cmd == "sync":
+            payload = {"force": not args.no_force}
+            if args.doc:
+                payload["doc"] = args.doc
+            out = _call("POST", "/agent/sync", payload)
+        elif args.cmd == "test-place":
+            out = _call("POST", "/agent/test-place", {
+                "action": args.action,
+                "doc": args.doc,
+                "page": args.page,
+                "fallback": not args.disable_fallback,
+            })
+        else:
+            return 2
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

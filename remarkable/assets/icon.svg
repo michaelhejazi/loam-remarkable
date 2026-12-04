@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <defs>
+    <linearGradient id="rm-tile" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2B2B2A"/>
+      <stop offset="1" stop-color="#151515"/>
+    </linearGradient>
+    <linearGradient id="rm-body" x1="10" y1="8" x2="46" y2="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#E4E3DF"/>
+      <stop offset="1" stop-color="#C9C8C3"/>
+    </linearGradient>
+    <linearGradient id="rm-screen" x1="20" y1="12" x2="44" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F6F5F0"/>
+      <stop offset="1" stop-color="#E9E7E0"/>
+    </linearGradient>
+    <filter id="rm-sh" x="-20%" y="-15%" width="140%" height="135%">
+      <feDropShadow dx="0" dy="1.6" stdDeviation="1.6" flood-color="#000" flood-opacity="0.5"/>
+    </filter>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#rm-tile)"/>
+  <rect x="0.75" y="0.75" width="62.5" height="62.5" rx="14.25" stroke="#fff" stroke-opacity="0.08" stroke-width="1.5"/>
+  <!-- tablet: thin aluminium body, wide grip edge on the left, paper-white screen -->
+  <g filter="url(#rm-sh)">
+    <rect x="11" y="8" width="35" height="48" rx="3" fill="url(#rm-body)"/>
+    <rect x="18" y="11" width="25" height="42" rx="0.8" fill="url(#rm-screen)"/>
+  </g>
+  <!-- handwriting in black ink -->
+  <path d="M21.5 18.5 c1.6 -1.8 2.6 1.6 4.2 -0.2 s2.4 1.4 4.1 -0.3 s2.3 1.2 3.6 0.1" stroke="#1B1B1B" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M21.5 24 h13.5 M21.5 28 h16 M21.5 32 h11" stroke="#9A9893" stroke-width="1.3" stroke-linecap="round"/>
+  <path d="M21.2 38.6 c3 -2.4 5.2 2 8.2 -0.4" stroke="#1B1B1B" stroke-width="1.2" stroke-linecap="round"/>
+  <!-- the Marker: slim, dark, resting diagonally across the screen edge -->
+  <g transform="translate(46.5 33) rotate(24)" filter="url(#rm-sh)">
+    <rect x="-2" y="-21" width="4" height="31" rx="1.6" fill="#3A3A39"/>
+    <rect x="-2" y="-21" width="1.3" height="31" rx="0.65" fill="#fff" fill-opacity="0.14"/>
+    <path d="M-2 10 L2 10 L0.5 15.2 L-0.5 15.2 Z" fill="#2A2A29"/>
+    <path d="M-0.5 15.2 L0.5 15.2 L0 17 Z" fill="#D9D8D3"/>
+  </g>
+</svg>
