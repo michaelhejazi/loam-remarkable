@@ -23,7 +23,10 @@ import pymupdf
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 SERVER_DIR = PLUGIN_ROOT / "server"
-FIXTURES_DIR = PLUGIN_ROOT / "tests" / "fixtures"
+# The `.rm` stroke fixtures are rmscene's own test data (https://github.com/ricklupton/rmscene,
+# tests/data). They are binary, so they are not shipped here: point RMSCENE_FIXTURES at a
+# checkout's tests/data to run the parsing test; without it that one test is skipped.
+FIXTURES_DIR = Path(os.environ.get("RMSCENE_FIXTURES") or (PLUGIN_ROOT / "tests" / "fixtures"))
 
 sys.path.insert(0, str(SERVER_DIR))
 
@@ -486,6 +489,7 @@ class RemarkablePluginTests(unittest.TestCase):
 
     # -------- 3. `rmscene` Parsing on Real `.rm` Fixture Files --------
 
+    @unittest.skipUnless((FIXTURES_DIR / "Wikipedia_highlighted_p1.rm").is_file(), "set RMSCENE_FIXTURES to rmscene's tests/data")
     def test_rmscene_real_fixtures_highlights_colors_strokes_and_text(self) -> None:
         # A. Wikipedia highlights (v6 legacy PenColor enums)
         p1 = parse_rm_bytes((FIXTURES_DIR / "Wikipedia_highlighted_p1.rm").read_bytes(), device_model="rm2")
@@ -586,6 +590,7 @@ class RemarkablePluginTests(unittest.TestCase):
 
     # -------- 5. End-to-End Standalone Integration: Mock Cloud + remarkable.sync v2 + Vault + MCP --------
 
+    @unittest.skipUnless((FIXTURES_DIR / "Wikipedia_highlighted_p1.rm").is_file(), "set RMSCENE_FIXTURES to rmscene's tests/data")
     def test_end_to_end_standalone_sync_service_v2_and_mcp(self) -> None:
         import urllib.error as _ue
         import urllib.request as _ur
