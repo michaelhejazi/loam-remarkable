@@ -135,6 +135,8 @@ When this plugin is running, Loam advertises `remarkable.sync` **version 2** ove
 .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
+Two tests parse real `.rm` stroke files from [rmscene](https://github.com/ricklupton/rmscene)'s own test data, which is binary and so not shipped here. Clone rmscene and set `RMSCENE_FIXTURES=<rmscene>/tests/data` to run them; without it they are skipped.
+
 ## Made by
 
 Michael Hejazi. Under the MIT license ([LICENSE](LICENSE)).
