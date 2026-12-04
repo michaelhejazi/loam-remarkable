@@ -1,6 +1,6 @@
 [project]
 name = "loam-remarkable"
-version = "1.0.0"
+version = "1.0.2"
 description = "Standalone Loam plugin for reMarkable tablets: cloud sync, EPUB typesetting, vault notes, peer service, and full agent tools"
 requires-python = ">=3.11"
 dependencies = [
