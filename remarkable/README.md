@@ -71,8 +71,8 @@ Every outbound host matches `touches.network` in [PLUGIN.md](PLUGIN.md):
 
 - **`webapp-prod.cloud.remarkable.engineering`** — Exchanges your one-time pairing code for a device token and refreshes short-lived session JWTs.
 - **`internal.cloud.remarkable.com`** — Checks your account root hash, downloads changed document metadata and `.rm` v6 stroke blobs, uploads PDFs/EPUBs you send, creates/renames/moves folders and tags, and updates `cPages.lastOpened` reading place.
-- **`generativelanguage.googleapis.com`** *(optional)* — Receives only cropped PNG images of handwritten margin notes, inserted pages, or notebook pages when a Google key is saved and **Transcribe handwriting** is on.
-- **`api.openai.com`** *(optional)* — Same handwriting crops, used only as a fallback when no Google key is saved and **Transcribe handwriting** is on.
+- **`generativelanguage.googleapis.com`** *(optional)* — Receives cropped PNG images of handwritten margin notes, inserted pages, or notebook pages when a Google key is saved and **Transcribe handwriting** is on. For a note written in a book Loam sent to the tablet, it also receives up to 700 characters of the book paragraph beside the note, so names and terms are read correctly.
+- **`api.openai.com`** *(optional)* — The same handwriting crops and book-paragraph context, used only as a fallback when no Google key is saved and **Transcribe handwriting** is on.
 
 ## Agent tools (`remarkable_*`)
 
