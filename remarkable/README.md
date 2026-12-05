@@ -52,16 +52,11 @@ Then turn the plugin on and open **Settings › Plugins › reMarkable**.
 
 > **Unofficial cloud API caveat:** reMarkable does not publish a supported public third-party cloud API. This plugin implements reMarkable's sync v3/v4 content-addressed protocol directly (`Castagnoli CRC32C` headers and generation compare-and-swap retries). If reMarkable changes its cloud protocol, sync will pause safely with a clear status message until the plugin is updated. Unlinking or changing accounts never deletes files on your tablet or notes in your vault.
 
-## Keys and what they cost
+## Keys
 
 **No API key is required** to pair, browse, search, read exact highlights and typed text, typeset and upload EPUBs/PDFs, organize folders/tags, export annotated PDFs/PNGs/Markdown, or save cropped handwriting images into your vault.
 
-An **optional** vision API key enables automatic transcription of handwritten margin notes, inserted pages, and notebook pages (uncertain words are flagged for review):
-
-| Provider | How it is used | Model | Typical cost |
-| --- | --- | --- | --- |
-| **Google Gemini** (`google`, optional) | Primary handwriting transcription when saved in **Settings › Connections › API keys** | `gemini-flash-latest` | Fraction of a cent per handwritten page or margin crop (check current rates at [ai.google.dev/pricing](https://ai.google.dev/pricing)) |
-| **OpenAI** (`openai`, optional) | Fallback handwriting transcription when no Google key is saved | `gpt-4o-mini` | Fraction of a cent per handwritten page or margin crop (check current rates at [openai.com/api/pricing](https://openai.com/api/pricing/)) |
+An **optional** Google Gemini or OpenAI key of your own, saved in **Settings › Connections › API keys**, turns on transcription of handwritten margin notes, inserted pages, and notebook pages. Google is used when both are saved. Uncertain words are flagged for you to review.
 
 Turn off **Transcribe handwriting** in Settings at any time to keep ink images purely local with zero calls to Google or OpenAI.
 
