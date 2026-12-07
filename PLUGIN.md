@@ -1,7 +1,7 @@
 ---
 id: remarkable
 name: reMarkable
-version: 1.0.3
+version: 1.0.4
 author: Michael Hejazi
 api: 0
 kind: [extension]

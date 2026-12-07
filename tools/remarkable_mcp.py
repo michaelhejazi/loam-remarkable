@@ -465,7 +465,7 @@ def main() -> int:
                 "result": {
                     "protocolVersion": PROTOCOL,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "remarkable", "version": "1.0.3"},
+                    "serverInfo": {"name": "remarkable", "version": "1.0.4"},
                 },
             })
         elif method in ("notifications/initialized", "notifications/cancelled"):
