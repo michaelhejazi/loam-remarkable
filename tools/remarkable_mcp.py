@@ -58,7 +58,7 @@ TOOLS = [
     },
     {
         "name": "remarkable_read",
-        "description": "Read ANY document or notebook on the reMarkable (sync rules do not restrict agent reads). Returns highlights as exact text with colors, typed text, transcribed handwriting, page tags, reading place, optional PDF page text, and rendered page image paths.",
+        "description": "Read ANY document or notebook on the reMarkable (sync rules do not restrict agent reads). Returns highlights as exact text with colors, typed text, transcribed handwriting, page tags, reading place, optional PDF page text, and rendered page image paths (for scrolled multi-screen notebook/inserted pages, reports `screens`, returns all screen-sized slice paths in `image_paths`, and transcribes all screens).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -108,7 +108,7 @@ TOOLS = [
     },
     {
         "name": "remarkable_export",
-        "description": "Export a document or notebook from the reMarkable as an annotated composite PDF, rendered PNG pages, a Markdown annotation note, or the untouched original PDF/EPUB.",
+        "description": "Export a document or notebook from the reMarkable as an annotated composite PDF (extending tall scrolled pages to their full height), rendered PNG pages (screen-sized slices for scrolled pages), a Markdown annotation note, or the untouched original PDF/EPUB.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -465,7 +465,7 @@ def main() -> int:
                 "result": {
                     "protocolVersion": PROTOCOL,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "remarkable", "version": "1.0.4"},
+                    "serverInfo": {"name": "remarkable", "version": "1.0.5"},
                 },
             })
         elif method in ("notifications/initialized", "notifications/cancelled"):

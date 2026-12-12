@@ -30,7 +30,16 @@ from config import (
 )
 from content_schema import read_last_opened, resolve_pages
 from epub_xhtml import build_epub_anchor_map
-from rm_parser import ParsedRmPage, parse_rm_bytes, render_page_png, render_stroke_group_png
+from rm_parser import (
+    PageExtent,
+    ParsedRmPage,
+    RenderedPageSlice,
+    page_vertical_extent,
+    parse_rm_bytes,
+    render_page_png,
+    render_page_slices,
+    render_stroke_group_png,
+)
 from typesetter import (
     TypesetOOMError,
     TypstMissingError,
@@ -46,6 +55,30 @@ from vision import VisionTranscriber
 
 STATE_VERSION = 2
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _normalize_overlap_line(line: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", line.lower()).strip()
+
+
+def _dedupe_overlap_text(prev_text: str, next_text: str) -> str:
+    """Drop 1–4 leading lines of `next_text` that duplicate the trailing lines of `prev_text`."""
+    prev_lines = [ln for ln in prev_text.splitlines() if ln.strip()]
+    next_lines = next_text.splitlines()
+    if not prev_lines or not next_lines:
+        return next_text
+    # Map non-empty indices in next_lines so blank lines don't interfere
+    non_empty_idx = [i for i, ln in enumerate(next_lines) if ln.strip()]
+    if not non_empty_idx:
+        return next_text
+    max_k = min(4, len(prev_lines), len(non_empty_idx))
+    for k in range(max_k, 0, -1):
+        prev_tail = [_normalize_overlap_line(ln) for ln in prev_lines[-k:]]
+        next_head = [_normalize_overlap_line(next_lines[non_empty_idx[j]]) for j in range(k)]
+        if any(prev_tail) and prev_tail == next_head:
+            cut_at = non_empty_idx[k - 1] + 1
+            return "\n".join(next_lines[cut_at:]).strip()
+    return next_text
 
 
 def restore_quote(hl_text: str, source: str) -> str:
@@ -442,10 +475,58 @@ class SyncEngine:
                     base = _default_state()
                     base.update(raw)
                     base["version"] = STATE_VERSION
+                    if self._reconcile_stale_places(base):
+                        self._state = base
+                        self._save_state()
                     return base
             except (OSError, ValueError):
                 pass
         return _default_state()
+
+    @staticmethod
+    def _reconcile_stale_places(state: dict[str, Any]) -> bool:
+        """Clear any stale `place` superseded by a newer `last_pushed_at` or off-device state."""
+        managed = state.get("managed_docs")
+        if not isinstance(managed, dict):
+            return False
+        dirty = False
+        for rec in managed.values():
+            if not isinstance(rec, dict):
+                continue
+            place = rec.get("place")
+            if not isinstance(place, dict):
+                continue
+            if not rec.get("on_device") or rec.get("removed_on_device"):
+                rec["place"] = None
+                dirty = True
+                continue
+            pushed_at = str(rec.get("last_pushed_at") or "")
+            place_at = str(place.get("at") or "")
+            if pushed_at and (not place_at or pushed_at >= place_at):
+                rec["place"] = None
+                dirty = True
+        return dirty
+
+    @staticmethod
+    def _effective_tablet_page(rec: dict[str, Any]) -> int | None:
+        """Return the page the tablet currently sits on (accounting for pushed places vs tablet moves)."""
+        if not rec.get("on_device") or rec.get("removed_on_device"):
+            return None
+        rm_pg = rec.get("last_rm_page")
+        rm_pg_int = int(rm_pg) if isinstance(rm_pg, (int, float)) and int(rm_pg) >= 1 else None
+        if rec.get("fallback_page") is not None:
+            return rm_pg_int
+        pushed_pg = rec.get("last_pushed_page")
+        pushed_pg_int = int(pushed_pg) if isinstance(pushed_pg, (int, float)) and int(pushed_pg) >= 1 else None
+        if pushed_pg_int is not None and rm_pg_int is not None:
+            pushed_at = str(rec.get("last_pushed_at") or "")
+            rm_at = str(rec.get("last_rm_place_ts") or "")
+            if not rm_at or pushed_at >= rm_at:
+                return pushed_pg_int
+            return rm_pg_int
+        if pushed_pg_int is not None:
+            return pushed_pg_int
+        return rm_pg_int
 
     def _apply_inferred_folders(self, inferred: dict[str, str]) -> None:
         if not inferred:
@@ -508,6 +589,8 @@ class SyncEngine:
             "last_synced_at": rec.get("last_synced_at"),
             "uploaded_at": rec.get("uploaded_at"),
             "last_rm_page": rec.get("last_rm_page"),
+            "last_pushed_at": rec.get("last_pushed_at"),
+            "tablet_page": self._effective_tablet_page(rec),
             "place": rec.get("place"),
             "fallback_page": rec.get("fallback_page"),
             "error": rec.get("error"),
@@ -1481,10 +1564,17 @@ class SyncEngine:
                     cur["fallback_page"] = target_pg
                     cur["last_pushed_at"] = caller_at
                     cur["last_pushed_page"] = target_pg
+                    cur["place"] = None
                     self._bump_rev_unlocked(cur)
                     self._save_state()
                 self.notify_consumers("document_updated", consumer=c, external_id=external_id, state=cur.get("state"))
-                return {"ok": True, "mode": "fallback", "page": target_pg, "fallback_page": target_pg}
+                return {
+                    "ok": True,
+                    "mode": "fallback",
+                    "page": target_pg,
+                    "fallback_page": target_pg,
+                    "tablet_page": self._effective_tablet_page(cur),
+                }
 
             self.cloud.mirror(force=False)
             doc = self.cloud.cached_tree.docs.get(doc_id)
@@ -1497,12 +1587,14 @@ class SyncEngine:
                 cur["last_pushed_at"] = caller_at
                 cur["last_pushed_page"] = target_pg
                 cur["fallback_page"] = None
+                cur["place"] = None
                 self._bump_rev_unlocked(cur)
                 self._save_state()
             return {
                 "ok": True,
                 "mode": "write",
                 "page": target_pg,
+                "tablet_page": target_pg,
                 "fallback_page": None,
                 "timestamp": res.get("new_timestamp"),
             }
@@ -1687,6 +1779,7 @@ class SyncEngine:
                                 rec["on_device"] = False
                                 rec["removed_on_device"] = True
                                 rec["in_finished"] = False
+                                rec["place"] = None
                                 rec["state"] = "none"
                                 rec["state_updated_at"] = now
                                 rec["error"] = None
@@ -1869,7 +1962,9 @@ class SyncEngine:
                 parsed = parse_rm_bytes(
                     rm_bytes,
                     device_model=model,
-                    pdf_page_size_pt=None if slot.is_inserted else default_pdf_pt,
+                    pdf_page_size_pt=(
+                        default_pdf_pt if (doc.file_type in ("pdf", "epub") and not slot.is_inserted) else None
+                    ),
                 )
                 if parsed.detected_model:
                     self.cloud.record_detected_model(parsed.detected_model)
@@ -1887,8 +1982,14 @@ class SyncEngine:
                 img_rel: str | None = None
                 transcription: str | None = None
                 needs_review = False
+                transcription_error = None
                 if parsed is not None:
-                    png = render_page_png(parsed, device_model=model, target_width=1000)
+                    png = render_page_png(
+                        parsed,
+                        device_model=model,
+                        target_width=1000,
+                        vertical_scroll=slot.vertical_scroll,
+                    )
                     img_hash = hashlib.sha256(png).hexdigest()[:10]
                     rel_path = f"{safe_owner_dir}/inserted_after_p{after_pg}_{img_hash}.png"
                     dst = att_dir / rel_path
@@ -1898,17 +1999,26 @@ class SyncEngine:
                     img_rel = f"{att_rel_root}/{rel_path}"
 
                     parts = []
+                    transcription_error = None
                     if parsed.typed_text:
                         parts.append(parsed.typed_text)
                     if transcribe_on and parsed.writing_strokes:
                         ctx = (para_by_id.get(anchor["para_id"]) or {}).get("text") or "" if anchor else ""
-                        tr = self.vision.transcribe(png, context_text=ctx, kind="inserted_page")
+                        _ext, ins_slices = render_page_slices(
+                            parsed,
+                            device_model=model,
+                            target_width=1000,
+                            vertical_scroll=slot.vertical_scroll,
+                        )
+                        tr = self._transcribe_rendered_slices(ins_slices, kind="inserted_page", context_text=ctx)
                         if tr.get("transcription"):
                             parts.append(tr["transcription"])
+                        if tr.get("error"):
+                            transcription_error = tr["error"]
                         needs_review = bool(tr.get("needs_review"))
                     transcription = "\n\n".join(parts).strip() or None
 
-                annotations.append({
+                ins_ann: dict[str, Any] = {
                     "external_id": f"rm:{doc.doc_id}:ins:{slot.page_id}",
                     "kind": "inserted_page",
                     "page": after_pg,
@@ -1925,7 +2035,10 @@ class SyncEngine:
                     "needs_review": needs_review,
                     "page_tags": ptags,
                     "highlight_color": None,
-                })
+                }
+                if transcription_error:
+                    ins_ann["transcription_error"] = transcription_error
+                annotations.append(ins_ann)
                 continue
 
             # Case B: Regular page
@@ -1995,15 +2108,17 @@ class SyncEngine:
                     img_rel = f"{att_rel_root}/{rel_path}"
 
                     transcription = None
+                    transcription_error = None
                     needs_review = False
                     ctx = (para_by_id.get(para_id) or {}).get("text") or "" if para_id else ""
                     if transcribe_on:
                         tr = self.vision.transcribe(png, context_text=ctx, kind="margin_note")
                         transcription = tr.get("transcription") or None
+                        transcription_error = tr.get("error") or None
                         needs_review = bool(tr.get("needs_review"))
 
                     snippet = ctx[:220] if ctx else (entry.get("first_line") or "" if entry else f"Margin note on p. {pdf_page}")
-                    annotations.append({
+                    mn_ann: dict[str, Any] = {
                         "external_id": f"rm:{doc.doc_id}:ink:{slot.page_id}:{grp.content_hash}",
                         "kind": "margin_note",
                         "page": pdf_page,
@@ -2020,7 +2135,10 @@ class SyncEngine:
                         "needs_review": needs_review,
                         "page_tags": ptags,
                         "highlight_color": None,
-                    })
+                    }
+                    if transcription_error:
+                        mn_ann["transcription_error"] = transcription_error
+                    annotations.append(mn_ann)
                     page_had_mark = True
 
             # B3. Page-only tags
@@ -2141,6 +2259,100 @@ class SyncEngine:
                         raw = raw.rstrip() + f"\n\n---\n\n{marker} ({_utc_now()[:10]})\n"
                         note_path.write_text(raw, encoding="utf-8")
 
+    def _transcribe_rendered_slices(
+        self,
+        slices: list[RenderedPageSlice],
+        *,
+        kind: str,
+        context_text: str = "",
+    ) -> dict[str, Any]:
+        """Transcribe one or more rendered page slices and stitch them cleanly in reading order."""
+        if not slices:
+            return {"transcription": None, "needs_review": False, "uncertain_words": [], "slice_count": 0}
+        if len(slices) == 1:
+            if not slices[0].has_writing:
+                return {"transcription": None, "needs_review": False, "uncertain_words": [], "slice_count": 1}
+            tr = self.vision.transcribe(slices[0].png_bytes, context_text=context_text, kind=kind)
+            return {
+                **tr,
+                "slice_count": 1,
+            }
+
+        chunks: list[tuple[str, float, bool]] = []
+        errors: list[str] = []
+        needs_review = False
+        uncertain_words: list[str] = []
+        seen_uncertain: set[str] = set()
+        prev_text = ""
+        prev_tail = ""
+        provider = None
+        model_name = None
+
+        for sl in slices:
+            if not sl.has_writing:
+                continue
+            ov_note = prev_tail if (sl.overlap_top and prev_tail) else ""
+            tr = self.vision.transcribe(
+                sl.png_bytes,
+                context_text=context_text,
+                kind=kind,
+                overlap_note=ov_note,
+            )
+            if provider is None and tr.get("provider"):
+                provider = tr.get("provider")
+            if model_name is None and tr.get("model"):
+                model_name = tr.get("model")
+            if tr.get("needs_review"):
+                needs_review = True
+            if tr.get("error"):
+                errors.append(str(tr["error"]))
+            for w in tr.get("uncertain_words") or []:
+                ws = str(w).strip()
+                if ws and ws not in seen_uncertain:
+                    seen_uncertain.add(ws)
+                    uncertain_words.append(ws)
+            txt = (tr.get("transcription") or "").strip()
+            if sl.overlap_top and prev_text and txt:
+                txt = _dedupe_overlap_text(prev_text, txt)
+            if txt:
+                chunks.append((txt, sl.gap_above, sl.overlap_top))
+                prev_text = txt
+                tail_lines = [ln for ln in txt.splitlines() if ln.strip()][-3:]
+                prev_tail = "\n".join(tail_lines)[-350:]
+
+        err_msg = "; ".join(dict.fromkeys(errors)) if errors else None
+        if not chunks:
+            out_empty: dict[str, Any] = {
+                "transcription": None,
+                "confident": not needs_review,
+                "needs_review": needs_review,
+                "uncertain_words": uncertain_words,
+                "provider": provider,
+                "model": model_name,
+                "slice_count": len(slices),
+            }
+            if err_msg:
+                out_empty["error"] = err_msg
+            return out_empty
+
+        pieces: list[str] = [chunks[0][0]]
+        for txt, gap_above, ov in chunks[1:]:
+            sep = "\n\n" if (gap_above >= 35.0 or ov) else "\n"
+            pieces.append(sep + txt)
+        combined = "".join(pieces).strip()
+        out_combined: dict[str, Any] = {
+            "transcription": combined or None,
+            "confident": not needs_review,
+            "needs_review": needs_review,
+            "uncertain_words": uncertain_words,
+            "provider": provider,
+            "model": model_name,
+            "slice_count": len(slices),
+        }
+        if err_msg:
+            out_combined["error"] = err_msg
+        return out_combined
+
     def _render_document_markdown(
         self,
         doc: DocRecord,
@@ -2209,21 +2421,38 @@ class SyncEngine:
 
             if is_notebook:
                 if parsed and (parsed.writing_strokes or parsed.highlighter_strokes or parsed.highlights):
-                    png = render_page_png(parsed, device_model=model, target_width=1000)
-                    if save_ink:
-                        h8 = hashlib.sha256(png).hexdigest()[:8]
-                        rel_img = f"notebooks/{doc.doc_id[:12]}/p{slot.display_page}_{h8}.png"
-                        dst = att_dir / rel_img
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        if not dst.is_file():
-                            dst.write_bytes(png)
-                        lines.append(f"![Page {slot.display_page}]({_relative_md_link(dst, note_dir)})")
+                    ext, slices = render_page_slices(
+                        parsed,
+                        device_model=model,
+                        target_width=1000,
+                        vertical_scroll=slot.vertical_scroll,
+                    )
+                    if ext.scrolled:
+                        lines.append(f"*Scrolled page · {ext.screens} screens*")
                         lines.append("")
+                    if save_ink:
+                        for sl in slices:
+                            h8 = hashlib.sha256(sl.png_bytes).hexdigest()[:8]
+                            if len(slices) == 1:
+                                rel_img = f"notebooks/{doc.doc_id[:12]}/p{slot.display_page}_{h8}.png"
+                                alt = f"Page {slot.display_page}"
+                            else:
+                                rel_img = f"notebooks/{doc.doc_id[:12]}/p{slot.display_page}_s{sl.index:02d}_{h8}.png"
+                                alt = f"Page {slot.display_page} ({sl.index}/{sl.total})"
+                            dst = att_dir / rel_img
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            if not dst.is_file():
+                                dst.write_bytes(sl.png_bytes)
+                            lines.append(f"![{alt}]({_relative_md_link(dst, note_dir)})")
+                            lines.append("")
                     if transcribe and parsed.writing_strokes:
-                        tr = self.vision.transcribe(png, kind="notebook_page")
+                        tr = self._transcribe_rendered_slices(slices, kind="notebook_page")
                         if tr.get("transcription"):
                             flag = " *(needs review)*" if tr.get("needs_review") else ""
                             lines.append(f"{tr['transcription']}{flag}")
+                            lines.append("")
+                        if tr.get("error"):
+                            lines.append(f"*[Transcription failed: {tr['error']}]*")
                             lines.append("")
                 if parsed and parsed.typed_text:
                     lines.append(parsed.typed_text)
@@ -2248,24 +2477,41 @@ class SyncEngine:
                     lines.append(f"*reMarkable · {pg_label} · {hl.color}*")
                     lines.append("")
                 if slot.is_inserted and (parsed.writing_strokes or parsed.typed_text):
-                    png = render_page_png(parsed, device_model=model, target_width=1000)
-                    if save_ink:
-                        h8 = hashlib.sha256(png).hexdigest()[:8]
-                        rel_img = f"documents/{doc.doc_id[:12]}/ins_{slot.display_page}_{h8}.png"
-                        dst = att_dir / rel_img
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        if not dst.is_file():
-                            dst.write_bytes(png)
-                        lines.append(f"![Inserted page]({_relative_md_link(dst, note_dir)})")
+                    ext, slices = render_page_slices(
+                        parsed,
+                        device_model=model,
+                        target_width=1000,
+                        vertical_scroll=slot.vertical_scroll,
+                    )
+                    if ext.scrolled:
+                        lines.append(f"*Scrolled page · {ext.screens} screens*")
                         lines.append("")
+                    if save_ink:
+                        for sl in slices:
+                            h8 = hashlib.sha256(sl.png_bytes).hexdigest()[:8]
+                            if len(slices) == 1:
+                                rel_img = f"documents/{doc.doc_id[:12]}/ins_{slot.display_page}_{h8}.png"
+                                alt = "Inserted page"
+                            else:
+                                rel_img = f"documents/{doc.doc_id[:12]}/ins_{slot.display_page}_s{sl.index:02d}_{h8}.png"
+                                alt = f"Inserted page ({sl.index}/{sl.total})"
+                            dst = att_dir / rel_img
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            if not dst.is_file():
+                                dst.write_bytes(sl.png_bytes)
+                            lines.append(f"![{alt}]({_relative_md_link(dst, note_dir)})")
+                            lines.append("")
                     if parsed.typed_text:
                         lines.append(parsed.typed_text)
                         lines.append("")
                     if transcribe and parsed.writing_strokes:
-                        tr = self.vision.transcribe(png, kind="inserted_page")
+                        tr = self._transcribe_rendered_slices(slices, kind="inserted_page")
                         if tr.get("transcription"):
                             flag = " *(needs review)*" if tr.get("needs_review") else ""
                             lines.append(f"{tr['transcription']}{flag}")
+                            lines.append("")
+                        if tr.get("error"):
+                            lines.append(f"*[Transcription failed: {tr['error']}]*")
                             lines.append("")
                 else:
                     if parsed.typed_text:
@@ -2291,6 +2537,9 @@ class SyncEngine:
                             if tr.get("transcription"):
                                 flag = " *(needs review)*" if tr.get("needs_review") else ""
                                 lines.append(f"{tr['transcription']}{flag}")
+                                lines.append("")
+                            if tr.get("error"):
+                                lines.append(f"*[Transcription failed: {tr['error']}]*")
                                 lines.append("")
 
         return "\n".join(lines).rstrip() + "\n"
@@ -2430,21 +2679,69 @@ class SyncEngine:
                 self.cloud.record_detected_model(parsed.detected_model)
 
             img_path_str: str | None = None
-            png_bytes: bytes | None = None
-            if include_images or (transcribe and parsed and parsed.writing_strokes):
-                png_bytes = render_page_png(
-                    parsed,
-                    pdf_bytes=pdf_bytes,
-                    pdf_page_index=(slot.orig_pdf_page if slot else (pnum - 1)),
-                    device_model=model,
-                    target_width=1000,
-                )
-            if include_images and png_bytes is not None:
-                h8 = hashlib.sha256(png_bytes).hexdigest()[:8]
-                img_file = render_dir / f"p{pnum}_{h8}.png"
-                if not img_file.is_file():
-                    img_file.write_bytes(png_bytes)
-                img_path_str = str(img_file)
+            img_paths: list[str] = []
+            slice_meta: list[dict[str, Any]] = []
+            is_free_canvas = (pdf_bytes is None) or bool(slot and slot.is_inserted) or (pdf_idx is None)
+            vs = slot.vertical_scroll if slot else None
+            page_ext: PageExtent | None = None
+            rendered_slices: list[RenderedPageSlice] = []
+
+            if is_free_canvas:
+                page_ext = page_vertical_extent(parsed, device_model=model, vertical_scroll=vs)
+                if include_images or (transcribe and parsed and parsed.writing_strokes):
+                    page_ext, rendered_slices = render_page_slices(
+                        parsed,
+                        device_model=model,
+                        target_width=1000,
+                        vertical_scroll=vs,
+                    )
+                if include_images and rendered_slices:
+                    for sl in rendered_slices:
+                        h8 = hashlib.sha256(sl.png_bytes).hexdigest()[:8]
+                        if len(rendered_slices) == 1:
+                            img_file = render_dir / f"p{pnum}_{h8}.png"
+                        else:
+                            img_file = render_dir / f"p{pnum}_s{sl.index:02d}_{h8}.png"
+                        if not img_file.is_file():
+                            img_file.write_bytes(sl.png_bytes)
+                        path_s = str(img_file)
+                        img_paths.append(path_s)
+                        if page_ext.scrolled:
+                            slice_meta.append({
+                                "slice": sl.index,
+                                "y_start": round(sl.y_start, 1),
+                                "y_end": round(sl.y_end, 1),
+                                "width": sl.width,
+                                "height": sl.height,
+                                "image_path": path_s,
+                            })
+                    img_path_str = img_paths[0] if img_paths else None
+                elif page_ext.scrolled and rendered_slices:
+                    slice_meta = [
+                        {
+                            "slice": sl.index,
+                            "y_start": round(sl.y_start, 1),
+                            "y_end": round(sl.y_end, 1),
+                        }
+                        for sl in rendered_slices
+                    ]
+            else:
+                png_bytes: bytes | None = None
+                if include_images or (transcribe and parsed and parsed.writing_strokes):
+                    png_bytes = render_page_png(
+                        parsed,
+                        pdf_bytes=pdf_bytes,
+                        pdf_page_index=pdf_idx,
+                        device_model=model,
+                        target_width=1000,
+                    )
+                if include_images and png_bytes is not None:
+                    h8 = hashlib.sha256(png_bytes).hexdigest()[:8]
+                    img_file = render_dir / f"p{pnum}_{h8}.png"
+                    if not img_file.is_file():
+                        img_file.write_bytes(png_bytes)
+                    img_path_str = str(img_file)
+                    img_paths = [img_path_str]
 
             handwriting_notes: list[dict[str, Any]] = []
             if parsed and parsed.writing_strokes:
@@ -2452,32 +2749,54 @@ class SyncEngine:
                     for grp in parsed.stroke_groups:
                         crop = render_stroke_group_png(grp)
                         tr = self.vision.transcribe(crop, kind="margin_note") if transcribe else {}
-                        handwriting_notes.append({
+                        hw_item: dict[str, Any] = {
                             **grp.to_dict(),
                             "transcription": tr.get("transcription"),
                             "needs_review": bool(tr.get("needs_review")),
-                        })
-                elif png_bytes is not None:
-                    tr = self.vision.transcribe(png_bytes, kind="notebook_page") if transcribe else {}
-                    handwriting_notes.append({
+                        }
+                        if tr.get("error"):
+                            hw_item["transcription_error"] = tr["error"]
+                        handwriting_notes.append(hw_item)
+                elif rendered_slices:
+                    hw_kind = "inserted_page" if (slot and slot.is_inserted) else "notebook_page"
+                    tr = self._transcribe_rendered_slices(rendered_slices, kind=hw_kind) if transcribe else {}
+                    hw_note: dict[str, Any] = {
                         "group_index": 0,
                         "region": "full_page",
                         "transcription": tr.get("transcription"),
                         "needs_review": bool(tr.get("needs_review")),
-                    })
+                    }
+                    if tr.get("error"):
+                        hw_note["transcription_error"] = tr["error"]
+                    if page_ext and page_ext.scrolled:
+                        hw_note["screens"] = page_ext.screens
+                        hw_note["slices"] = len(rendered_slices)
+                    handwriting_notes.append(hw_note)
 
+            screens = page_ext.screens if page_ext else 1
             entry_out: dict[str, Any] = {
                 "page": pnum,
                 "page_id": pid,
                 "pdf_page": slot.pdf_page if slot else pnum,
                 "is_inserted": slot.is_inserted if slot else False,
                 "after_pdf_page": slot.after_pdf_page if slot else None,
+                "screens": screens,
                 "page_tags": page_tags_map.get(pid) or [],
                 "highlights": [h.to_dict() for h in (parsed.highlights if parsed else [])],
                 "typed_text": parsed.typed_text if parsed else "",
                 "handwriting": handwriting_notes,
                 "image_path": img_path_str,
             }
+            if include_images:
+                entry_out["image_paths"] = img_paths
+            if page_ext and page_ext.scrolled:
+                entry_out["scrolled"] = True
+                entry_out["canvas_height"] = page_ext.canvas_height
+                entry_out["content_height"] = page_ext.content_height
+                if page_ext.vertical_scroll is not None:
+                    entry_out["vertical_scroll"] = round(page_ext.vertical_scroll, 1)
+                if slice_meta:
+                    entry_out["slices"] = slice_meta
             if include_text and pdf_idx is not None and not (slot and slot.is_inserted):
                 entry_out["pdf_text"] = pdf_texts.get(pdf_idx, "")
             page_results.append(entry_out)
@@ -2539,7 +2858,9 @@ class SyncEngine:
                 parse_rm_bytes(
                     self.cloud.download_blob(rm_entry.hash, rm_entry.name),
                     device_model=model,
-                    pdf_page_size_pt=None if slot.is_inserted else default_pdf_pt,
+                    pdf_page_size_pt=(
+                        default_pdf_pt if (doc.file_type in ("pdf", "epub") and not slot.is_inserted) else None
+                    ),
                 )
                 if rm_entry
                 else None
@@ -2552,33 +2873,56 @@ class SyncEngine:
 
             if slot.is_inserted and ((parsed and (parsed.writing_strokes or parsed.highlighter_strokes or parsed.typed_text)) or ptags):
                 img_path: str | None = None
+                img_paths_ann: list[str] = []
                 tr_text: str | None = None
                 needs_rev = False
+                ins_ext: PageExtent | None = None
+                tr_err = None
                 if parsed:
-                    png = render_page_png(parsed, device_model=model, target_width=1000)
+                    ins_ext, ins_slices = render_page_slices(
+                        parsed,
+                        device_model=model,
+                        target_width=1000,
+                        vertical_scroll=slot.vertical_scroll,
+                    )
                     if include_images:
-                        h8 = hashlib.sha256(png).hexdigest()[:8]
-                        fp = crop_dir / f"ins_after_p{pg_num}_{h8}.png"
-                        if not fp.is_file():
-                            fp.write_bytes(png)
-                        img_path = str(fp)
+                        for sl in ins_slices:
+                            h8 = hashlib.sha256(sl.png_bytes).hexdigest()[:8]
+                            if len(ins_slices) == 1:
+                                fp = crop_dir / f"ins_after_p{pg_num}_{h8}.png"
+                            else:
+                                fp = crop_dir / f"ins_after_p{pg_num}_s{sl.index:02d}_{h8}.png"
+                            if not fp.is_file():
+                                fp.write_bytes(sl.png_bytes)
+                            img_paths_ann.append(str(fp))
+                        img_path = img_paths_ann[0] if img_paths_ann else None
                     parts = [parsed.typed_text] if parsed.typed_text else []
                     if transcribe and parsed.writing_strokes:
-                        tr = self.vision.transcribe(png, kind="inserted_page")
+                        tr = self._transcribe_rendered_slices(ins_slices, kind="inserted_page")
                         if tr.get("transcription"):
                             parts.append(tr["transcription"])
+                        if tr.get("error"):
+                            tr_err = tr["error"]
                         needs_rev = bool(tr.get("needs_review"))
                     tr_text = "\n\n".join(parts).strip() or None
-                items.append({
+                ins_item: dict[str, Any] = {
                     "kind": "inserted_page",
                     "display_page": slot.display_page,
                     "after_pdf_page": pg_num,
                     "page_id": slot.page_id,
+                    "screens": ins_ext.screens if ins_ext else 1,
                     "transcription": tr_text,
                     "needs_review": needs_rev,
                     "page_tags": ptags,
                     "image_path": img_path,
-                })
+                }
+                if tr_err:
+                    ins_item["transcription_error"] = tr_err
+                if ins_ext and ins_ext.scrolled:
+                    ins_item["scrolled"] = True
+                if include_images and img_paths_ann:
+                    ins_item["image_paths"] = img_paths_ann
+                items.append(ins_item)
             elif parsed is not None:
                 for hl in parsed.highlights:
                     quote = hl.text
@@ -2622,7 +2966,7 @@ class SyncEngine:
                                     fp.write_bytes(png)
                                 img_path = str(fp)
                             tr = self.vision.transcribe(png, kind="margin_note") if transcribe else {}
-                            items.append({
+                            mn_item: dict[str, Any] = {
                                 "kind": "margin_note",
                                 "page": pg_num,
                                 "display_page": slot.display_page,
@@ -2632,27 +2976,49 @@ class SyncEngine:
                                 "needs_review": bool(tr.get("needs_review")),
                                 "page_tags": ptags,
                                 "image_path": img_path,
-                            })
+                            }
+                            if tr.get("error"):
+                                mn_item["transcription_error"] = tr["error"]
+                            items.append(mn_item)
                     else:
-                        png = render_page_png(parsed, device_model=model, target_width=1000)
+                        nb_ext, nb_slices = render_page_slices(
+                            parsed,
+                            device_model=model,
+                            target_width=1000,
+                            vertical_scroll=slot.vertical_scroll,
+                        )
                         img_path = None
+                        img_paths_nb: list[str] = []
                         if include_images:
-                            h8 = hashlib.sha256(png).hexdigest()[:8]
-                            fp = crop_dir / f"p{slot.display_page}_{h8}.png"
-                            if not fp.is_file():
-                                fp.write_bytes(png)
-                            img_path = str(fp)
-                        tr = self.vision.transcribe(png, kind="notebook_page") if transcribe else {}
-                        items.append({
+                            for sl in nb_slices:
+                                h8 = hashlib.sha256(sl.png_bytes).hexdigest()[:8]
+                                if len(nb_slices) == 1:
+                                    fp = crop_dir / f"p{slot.display_page}_{h8}.png"
+                                else:
+                                    fp = crop_dir / f"p{slot.display_page}_s{sl.index:02d}_{h8}.png"
+                                if not fp.is_file():
+                                    fp.write_bytes(sl.png_bytes)
+                                img_paths_nb.append(str(fp))
+                            img_path = img_paths_nb[0] if img_paths_nb else None
+                        tr = self._transcribe_rendered_slices(nb_slices, kind="notebook_page") if transcribe else {}
+                        nb_item: dict[str, Any] = {
                             "kind": "handwriting_page",
                             "page": pg_num,
                             "display_page": slot.display_page,
                             "page_id": slot.page_id,
+                            "screens": nb_ext.screens,
                             "transcription": tr.get("transcription"),
                             "needs_review": bool(tr.get("needs_review")),
                             "page_tags": ptags,
                             "image_path": img_path,
-                        })
+                        }
+                        if tr.get("error"):
+                            nb_item["transcription_error"] = tr["error"]
+                        if nb_ext.scrolled:
+                            nb_item["scrolled"] = True
+                        if include_images and img_paths_nb:
+                            nb_item["image_paths"] = img_paths_nb
+                        items.append(nb_item)
 
             if ptags and len(items) == page_items_before:
                 items.append({
@@ -2741,27 +3107,57 @@ class SyncEngine:
                     out_dir = export_root / "pages"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 files: list[str] = []
+                page_screens: dict[str, int] = {}
                 for pnum in selected:
                     slot = slots[pnum - 1] if pnum - 1 < len(slots) else None
                     pid = slot.page_id if slot else str(pnum - 1)
+                    is_ins = bool(slot and slot.is_inserted)
                     pdf_idx = slot.orig_pdf_page if slot else (pnum - 1)
                     pg_pt = None
-                    if src_pdf is not None and pdf_idx is not None and 0 <= pdf_idx < len(src_pdf) and not (slot and slot.is_inserted):
+                    has_pdf_bg = bool(src_pdf is not None and not is_ins and pdf_idx is not None and 0 <= pdf_idx < len(src_pdf))
+                    if has_pdf_bg and src_pdf is not None and pdf_idx is not None:
                         r = src_pdf[pdf_idx].rect
                         pg_pt = (float(r.width), float(r.height))
                     rm_entry = rm_files.get(pid)
                     parsed = parse_rm_bytes(self.cloud.download_blob(rm_entry.hash, rm_entry.name), device_model=model, pdf_page_size_pt=pg_pt) if rm_entry else None
-                    png = render_page_png(parsed, pdf_bytes=pdf_bytes, pdf_page_index=pdf_idx if not (slot and slot.is_inserted) else None, device_model=model, target_width=1400)
-                    fp = out_dir / f"{safe_title}_p{pnum:03d}.png"
-                    fp.write_bytes(png)
-                    files.append(str(fp))
-                return {"ok": True, "format": "png", "pages": selected, "files": files, "document": self.cloud.summarize_doc(doc)}
+                    if has_pdf_bg:
+                        png = render_page_png(parsed, pdf_bytes=pdf_bytes, pdf_page_index=pdf_idx, device_model=model, target_width=1400)
+                        fp = out_dir / f"{safe_title}_p{pnum:03d}.png"
+                        fp.write_bytes(png)
+                        files.append(str(fp))
+                        page_screens[str(pnum)] = 1
+                    else:
+                        ext, png_slices = render_page_slices(
+                            parsed,
+                            device_model=model,
+                            target_width=1400,
+                            vertical_scroll=slot.vertical_scroll if slot else None,
+                        )
+                        page_screens[str(pnum)] = ext.screens
+                        if len(png_slices) == 1:
+                            fp = out_dir / f"{safe_title}_p{pnum:03d}.png"
+                            fp.write_bytes(png_slices[0].png_bytes)
+                            files.append(str(fp))
+                        else:
+                            for sl in png_slices:
+                                fp = out_dir / f"{safe_title}_p{pnum:03d}_s{sl.index:02d}.png"
+                                fp.write_bytes(sl.png_bytes)
+                                files.append(str(fp))
+                return {
+                    "ok": True,
+                    "format": "png",
+                    "pages": selected,
+                    "page_screens": page_screens,
+                    "files": files,
+                    "document": self.cloud.summarize_doc(doc),
+                }
 
             # Annotated composite PDF
             out_pdf = pymupdf.open()
             spec = spec_for_model(model)
             def_w = spec.page_width_mm * 72.0 / 25.4
             def_h = spec.page_height_mm * 72.0 / 25.4
+            page_screens_pdf: dict[str, int] = {}
             try:
                 for pnum in selected:
                     slot = slots[pnum - 1] if pnum - 1 < len(slots) else None
@@ -2769,25 +3165,58 @@ class SyncEngine:
                     is_ins = bool(slot and slot.is_inserted)
                     pdf_idx = slot.orig_pdf_page if slot else (pnum - 1)
                     rm_entry = rm_files.get(pid)
-                    if src_pdf is not None and not is_ins and pdf_idx is not None and 0 <= pdf_idx < len(src_pdf) and rm_entry is None:
+                    has_pdf_bg = bool(src_pdf is not None and not is_ins and pdf_idx is not None and 0 <= pdf_idx < len(src_pdf))
+                    if has_pdf_bg and rm_entry is None and src_pdf is not None and pdf_idx is not None:
                         out_pdf.insert_pdf(src_pdf, from_page=pdf_idx, to_page=pdf_idx)
+                        page_screens_pdf[str(pnum)] = 1
                         continue
                     pg_w, pg_h = def_w, def_h
                     pg_pt = None
-                    if src_pdf is not None and not is_ins and pdf_idx is not None and 0 <= pdf_idx < len(src_pdf):
+                    if has_pdf_bg and src_pdf is not None and pdf_idx is not None:
                         r = src_pdf[pdf_idx].rect
                         pg_w, pg_h = float(r.width), float(r.height)
                         pg_pt = (pg_w, pg_h)
                     parsed = parse_rm_bytes(self.cloud.download_blob(rm_entry.hash, rm_entry.name), device_model=model, pdf_page_size_pt=pg_pt) if rm_entry else None
-                    png = render_page_png(
-                        parsed,
-                        pdf_bytes=pdf_bytes if not is_ins else None,
-                        pdf_page_index=pdf_idx if not is_ins else None,
-                        device_model=model,
-                        target_width=1400,
-                    )
-                    new_pg = out_pdf.new_page(width=pg_w, height=pg_h)
-                    new_pg.insert_image(new_pg.rect, stream=png)
+                    if has_pdf_bg:
+                        png = render_page_png(
+                            parsed,
+                            pdf_bytes=pdf_bytes,
+                            pdf_page_index=pdf_idx,
+                            device_model=model,
+                            target_width=1400,
+                        )
+                        new_pg = out_pdf.new_page(width=pg_w, height=pg_h)
+                        new_pg.insert_image(new_pg.rect, stream=png)
+                        page_screens_pdf[str(pnum)] = 1
+                    else:
+                        vs = slot.vertical_scroll if slot else None
+                        ext = page_vertical_extent(parsed, device_model=model, vertical_scroll=vs)
+                        page_screens_pdf[str(pnum)] = ext.screens
+                        tall_h = def_w * (ext.content_height / max(1, ext.canvas_width))
+                        if not ext.scrolled:
+                            png = render_page_png(parsed, device_model=model, target_width=1400)
+                            new_pg = out_pdf.new_page(width=def_w, height=def_h)
+                            new_pg.insert_image(new_pg.rect, stream=png)
+                        elif tall_h <= 14000.0:
+                            png = render_page_png(
+                                parsed,
+                                device_model=model,
+                                target_width=1400,
+                                vertical_scroll=vs,
+                            )
+                            new_pg = out_pdf.new_page(width=def_w, height=tall_h)
+                            new_pg.insert_image(new_pg.rect, stream=png)
+                        else:
+                            _ext, pdf_slices = render_page_slices(
+                                parsed,
+                                device_model=model,
+                                target_width=1400,
+                                vertical_scroll=vs,
+                            )
+                            for sl in pdf_slices:
+                                sl_h = def_w * (sl.height / max(1, sl.width))
+                                new_pg = out_pdf.new_page(width=def_w, height=sl_h)
+                                new_pg.insert_image(new_pg.rect, stream=sl.png_bytes)
                 dst = _dest_file(f"{safe_title} (annotated).pdf")
                 out_pdf.save(str(dst), deflate=True)
                 return {
@@ -2795,7 +3224,8 @@ class SyncEngine:
                     "format": "pdf",
                     "path": str(dst),
                     "pages": selected,
-                    "page_count": len(selected),
+                    "page_count": len(out_pdf),
+                    "page_screens": page_screens_pdf,
                     "bytes": dst.stat().st_size,
                     "document": self.cloud.summarize_doc(doc),
                 }

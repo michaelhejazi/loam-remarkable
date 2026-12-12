@@ -57,7 +57,7 @@ def next_crdt_ts(content: dict[str, Any], current_ts: str | None = None) -> str:
         for p in cpages.get("pages") or []:
             if not isinstance(p, dict):
                 continue
-            for field in ("idx", "redir", "deleted", "template"):
+            for field in ("idx", "redir", "deleted", "template", "verticalScroll", "scrollTime"):
                 obj = p.get(field)
                 if isinstance(obj, dict):
                     a, c = parse_crdt_ts(obj.get("timestamp"))
@@ -105,6 +105,7 @@ class PageSlot:
     is_inserted: bool         # True if blank page inserted into a PDF/EPUB document
     after_orig_pdf_page: int | None  # 0-based PDF page immediately preceding this inserted page
     idx_value: str            # cPages fractional index string (or "")
+    vertical_scroll: float | None = None  # cPages verticalScroll value (if present)
 
     @property
     def display_page(self) -> int:
@@ -128,6 +129,7 @@ class PageSlot:
             "is_inserted": self.is_inserted,
             "after_pdf_page": self.after_pdf_page,
             "idx_value": self.idx_value,
+            "vertical_scroll": self.vertical_scroll,
         }
 
 
@@ -168,6 +170,16 @@ def resolve_pages(content: dict[str, Any]) -> list[PageSlot]:
             if orig is not None:
                 last_orig = orig
 
+            vs_raw = entry.get("verticalScroll")
+            vs_val: float | None = None
+            if isinstance(vs_raw, dict) and vs_raw.get("value") is not None:
+                try:
+                    vs_val = float(vs_raw["value"])
+                except (TypeError, ValueError):
+                    vs_val = None
+            elif isinstance(vs_raw, (int, float)):
+                vs_val = float(vs_raw)
+
             slots.append(
                 PageSlot(
                     page_id=pid,
@@ -176,6 +188,7 @@ def resolve_pages(content: dict[str, Any]) -> list[PageSlot]:
                     is_inserted=is_ins,
                     after_orig_pdf_page=after_orig,
                     idx_value=str((entry.get("idx") or {}).get("value") or ""),
+                    vertical_scroll=vs_val,
                 )
             )
         return slots

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.server
+import io
 import json
 import os
 import shutil
@@ -933,7 +934,12 @@ class RemarkablePluginTests(unittest.TestCase):
             try:
                 init_r = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
                 self.assertEqual(init_r["result"]["serverInfo"]["name"], "remarkable")
-                self.assertEqual(init_r["result"]["serverInfo"]["version"], "1.0.0")
+                manifest_ver = next(
+                    ln.split(":", 1)[1].strip()
+                    for ln in (PLUGIN_ROOT / "PLUGIN.md").read_text(encoding="utf-8").splitlines()
+                    if ln.startswith("version:")
+                )
+                self.assertEqual(init_r["result"]["serverInfo"]["version"], manifest_ver)
                 list_r = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
                 tool_names = [t["name"] for t in list_r["result"]["tools"]]
                 for expected in (
@@ -1934,6 +1940,682 @@ class RemarkablePluginTests(unittest.TestCase):
         self.assertEqual(mdoc["state"], "failed")
         self.assertEqual(mdoc["error_code"], "too_large")
         self.assertIsNone(eng.status().get("paused_since"))
+
+    @staticmethod
+    def _build_synthetic_rm(
+        stroke_specs: list[list[tuple[float, float]]],
+        *,
+        paper_size: tuple[int, int] = (1620, 2160),
+    ) -> bytes:
+        """Build a valid v6 `.rm` binary file from raw (x, y) polylines (x centered at 0)."""
+        from rmscene import scene_items as si, scene_stream as ss
+        from rmscene.tagged_block_common import CrdtId, LwwValue
+
+        blocks: list[Any] = [
+            ss.SceneInfo(
+                current_layer=LwwValue(CrdtId(0, 1), CrdtId(0, 11)),
+                background_visible=LwwValue(CrdtId(0, 1), True),
+                root_document_visible=LwwValue(CrdtId(0, 1), True),
+                paper_size=paper_size,
+            ),
+            ss.SceneTreeBlock(tree_id=CrdtId(0, 11), node_id=CrdtId(0, 0), is_update=True, parent_id=CrdtId(0, 1)),
+            ss.TreeNodeBlock(si.Group(node_id=CrdtId(0, 1))),
+            ss.TreeNodeBlock(si.Group(node_id=CrdtId(0, 11))),
+            ss.SceneGroupItemBlock(
+                parent_id=CrdtId(0, 1),
+                item=ss.CrdtSequenceItem(
+                    item_id=CrdtId(0, 12),
+                    left_id=CrdtId(0, 0),
+                    right_id=CrdtId(0, 0),
+                    deleted_length=0,
+                    value=CrdtId(0, 11),
+                ),
+            ),
+        ]
+        prev_id = CrdtId(0, 0)
+        for idx, pts in enumerate(stroke_specs, start=1):
+            cur_id = CrdtId(1, idx)
+            blocks.append(
+                ss.SceneLineItemBlock(
+                    parent_id=CrdtId(0, 11),
+                    item=ss.CrdtSequenceItem(
+                        item_id=cur_id,
+                        left_id=prev_id,
+                        right_id=CrdtId(0, 0),
+                        deleted_length=0,
+                        value=si.Line(
+                            color=si.PenColor.BLACK,
+                            tool=si.Pen.BALLPOINT_2,
+                            points=[
+                                si.Point(x=float(px), y=float(py), speed=10, direction=0, width=10, pressure=128)
+                                for px, py in pts
+                            ],
+                            thickness_scale=1.5,
+                            starting_length=0.0,
+                        ),
+                    ),
+                )
+            )
+            prev_id = cur_id
+        buf = io.BytesIO()
+        ss.write_blocks(buf, blocks)
+        return buf.getvalue()
+
+    @staticmethod
+    def _has_dark_ink(png_bytes: bytes, *, y_frac_start: float = 0.0, y_frac_end: float = 1.0) -> bool:
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        y0 = max(0, int(img.height * y_frac_start))
+        y1 = min(img.height, max(y0 + 1, int(img.height * y_frac_end)))
+        raw = img.crop((0, y0, img.width, y1)).tobytes()
+        for i in range(0, len(raw), 3):
+            if raw[i] < 120 and raw[i + 1] < 120 and raw[i + 2] < 120:
+                return True
+        return False
+
+    def test_scrolled_notebook_read_export_sync_and_single_screen_parity(self) -> None:
+        """Scrolled notebook pages render & transcribe every screen across read/annotations/export/sync,
+        while ordinary one-screen pages stay identical to before."""
+        from PIL import Image
+        import pymupdf
+        from rm_parser import page_vertical_extent, plan_page_slices, render_page_slices
+        from sync_engine import _dedupe_overlap_text
+
+        # 1. Ordinary 1-screen notebook page (ink ends at y=1600 <= 2160)
+        one_screen_rm = self._build_synthetic_rm([
+            [(-400, 300), (400, 300)],
+            [(-400, 1600), (400, 1600)],
+        ])
+        parsed_one = parse_rm_bytes(one_screen_rm, device_model="paper_pro")
+        ext_one, slices_one = render_page_slices(parsed_one, device_model="paper_pro", target_width=1000)
+        self.assertFalse(ext_one.scrolled)
+        self.assertEqual(ext_one.screens, 1)
+        self.assertEqual(ext_one.content_height, 2160)
+        self.assertEqual(len(slices_one), 1)
+        self.assertEqual((slices_one[0].width, slices_one[0].height), (1000, 1333))
+        self.assertEqual(
+            slices_one[0].png_bytes,
+            render_page_png(parsed_one, device_model="paper_pro", target_width=1000),
+        )
+
+        # 2. Four-screen scrolled notebook page (strokes down to y=6420 with natural paragraph gaps)
+        long_strokes: list[list[tuple[float, float]]] = []
+        for y in (
+            200, 400, 600, 900, 1200, 1500, 1780,  # screen 1 (gap 1780..1980)
+            1980, 2250, 2550, 2900, 3200, 3500,    # screen 2 (gap 3500..3740)
+            3740, 4100, 4500, 4900, 5300, 5600,    # screen 3 (gap 5600..5820)
+            5820, 6100, 6420,                      # screen 4
+        ):
+            long_strokes.append([(-500, y), (500, y + 18)])
+        long_rm = self._build_synthetic_rm(long_strokes)
+        parsed_long = parse_rm_bytes(long_rm, device_model="paper_pro")
+
+        ext_long, slices_long = render_page_slices(
+            parsed_long, device_model="paper_pro", target_width=1000, vertical_scroll=6897.0
+        )
+        self.assertTrue(ext_long.scrolled)
+        self.assertEqual(ext_long.screens, 4)
+        self.assertGreaterEqual(ext_long.content_height, 6480)
+        self.assertEqual(len(slices_long), 4)
+        self.assertTrue(all(not sl.overlap_top for sl in slices_long))
+        # Every slice contains dark ink and covers the entire page from y=0 to content_height
+        self.assertEqual(slices_long[0].y_start, 0.0)
+        self.assertEqual(slices_long[-1].y_end, float(ext_long.content_height))
+        for sl in slices_long:
+            self.assertEqual(sl.width, 1000)
+            self.assertLessEqual(sl.height, 1500)
+            self.assertTrue(sl.has_writing)
+            self.assertTrue(self._has_dark_ink(sl.png_bytes))
+
+        # Full tall render_page_png also covers the bottom ink without clipping
+        tall_png = render_page_png(parsed_long, device_model="paper_pro", target_width=1000, vertical_scroll=6897.0)
+        tall_img = Image.open(io.BytesIO(tall_png))
+        self.assertEqual(tall_img.width, 1000)
+        self.assertGreater(tall_img.height, 3900)
+        self.assertTrue(self._has_dark_ink(tall_png, y_frac_start=0.88, y_frac_end=1.0))
+
+        # 3. Overlap fallback when a continuous vertical stroke spans the entire cut window
+        tall_diagram_rm = self._build_synthetic_rm([
+            [(-400, 200), (400, 220)],
+            [(0, 1200), (0, 2800)],  # continuous vertical line through [0.7*2160, 2160]
+            [(-400, 3400), (400, 3420)],
+        ])
+        parsed_diag = parse_rm_bytes(tall_diagram_rm, device_model="paper_pro")
+        _dext, diag_slices = plan_page_slices(parsed_diag, device_model="paper_pro")
+        self.assertGreaterEqual(len(diag_slices), 2)
+        self.assertTrue(diag_slices[1].overlap_top)
+        self.assertLess(diag_slices[1].y_start, diag_slices[0].y_end)
+        self.assertEqual(
+            _dedupe_overlap_text("Line A\nLine B\nLine C", "Line B\nLine C\nLine D"),
+            "Line D",
+        )
+
+        # 4. End-to-end SyncEngine: read, annotations, export (png/pdf/markdown), and vault sync
+        mock_cloud = MockRemarkableCloud()
+        cloud_url = mock_cloud.start()
+        try:
+            cfg = self._make_config(mock_cloud_url=cloud_url)
+            cloud = RemarkableCloudClient(cfg)
+            cloud.register_device(mock_cloud.valid_code)
+
+            nb_id = "nb-scrolled-0001"
+            p1_id = "pg-scrolled-0001"
+            p2_id = "pg-normal-0002"
+            meta = {
+                "deleted": False,
+                "lastModified": "1796605148093",
+                "metadatamodified": False,
+                "modified": False,
+                "parent": "",
+                "pinned": False,
+                "synced": True,
+                "type": "DocumentType",
+                "version": 1,
+                "visibleName": "Long Essay",
+            }
+            content = {
+                "fileType": "notebook",
+                "formatVersion": 2,
+                "orientation": "portrait",
+                "pageCount": 2,
+                "tags": [{"name": "loam", "timestamp": 1796605148000}],
+                "pageTags": [],
+                "cPages": {
+                    "lastOpened": {"timestamp": "1:1", "value": p1_id},
+                    "original": {"timestamp": "0:0", "value": -1},
+                    "pages": [
+                        {
+                            "id": p1_id,
+                            "idx": {"timestamp": "1:1", "value": "ba"},
+                            "verticalScroll": {"timestamp": "1:2", "value": 6897},
+                        },
+                        {
+                            "id": p2_id,
+                            "idx": {"timestamp": "1:2", "value": "bb"},
+                            "verticalScroll": {"timestamp": "1:2", "value": 2160},
+                        },
+                    ],
+                },
+            }
+            rec = DocRecord(doc_id=nb_id, hash="", size=0, files=[])
+            for name, raw in (
+                (f"{nb_id}.metadata", json.dumps(meta).encode("utf-8")),
+                (f"{nb_id}.content", json.dumps(content).encode("utf-8")),
+                (f"{nb_id}/{p1_id}.rm", long_rm),
+                (f"{nb_id}/{p2_id}.rm", one_screen_rm),
+            ):
+                h = sha256_hex(raw)
+                mock_cloud.blobs[h] = raw
+                rec.files.append(FileEntry(hash=h, entry_type="0", name=name, subfiles=0, size=len(raw)))
+            mock_cloud.seed_doc(rec)
+
+            # Also verify scrolled inserted page inside a PDF & normal PDF verticalScroll non-regression
+            pdf_doc = pymupdf.open()
+            pg = pdf_doc.new_page(width=612, height=792)  # US Letter (~2497 rm units tall)
+            pg.insert_text((72, 72), "Sample PDF page")
+            pdf_bytes = pdf_doc.tobytes()
+            pdf_doc.close()
+
+            pdf_id = "pdf-with-scrolled-ins"
+            pdf_p1 = "pdf-pg-1"
+            pdf_ins = "pdf-ins-1"
+            pdf_meta = {**meta, "visibleName": "Paper With Notes"}
+            pdf_content = {
+                "fileType": "pdf",
+                "formatVersion": 2,
+                "orientation": "portrait",
+                "pageCount": 2,
+                "tags": [],
+                "pageTags": [],
+                "cPages": {
+                    "lastOpened": {"timestamp": "1:1", "value": pdf_p1},
+                    "original": {"timestamp": "0:0", "value": 1},
+                    "pages": [
+                        {
+                            "id": pdf_p1,
+                            "idx": {"timestamp": "1:1", "value": "ba"},
+                            "redir": {"timestamp": "1:1", "value": 0},
+                            "verticalScroll": {"timestamp": "1:2", "value": 2497.5},
+                        },
+                        {
+                            "id": pdf_ins,
+                            "idx": {"timestamp": "1:2", "value": "bb"},
+                            "verticalScroll": {"timestamp": "1:3", "value": 6897},
+                        },
+                    ],
+                },
+            }
+            pdf_rec = DocRecord(doc_id=pdf_id, hash="", size=0, files=[])
+            for name, raw in (
+                (f"{pdf_id}.metadata", json.dumps(pdf_meta).encode("utf-8")),
+                (f"{pdf_id}.content", json.dumps(pdf_content).encode("utf-8")),
+                (f"{pdf_id}.pdf", pdf_bytes),
+                (f"{pdf_id}/{pdf_ins}.rm", long_rm),
+            ):
+                h = sha256_hex(raw)
+                mock_cloud.blobs[h] = raw
+                pdf_rec.files.append(FileEntry(hash=h, entry_type="0", name=name, subfiles=0, size=len(raw)))
+            mock_cloud.seed_doc(pdf_rec)
+
+            slice_counter = {"n": 0}
+
+            def fake_vision(png: bytes, _ctx: str) -> dict[str, Any]:
+                slice_counter["n"] += 1
+                idx = slice_counter["n"]
+                return {
+                    "transcription": f"Section {idx} handwritten paragraph.",
+                    "confident": idx != 3,
+                    "needs_review": idx == 3,
+                    "uncertain_words": ["paragraph"] if idx == 3 else [],
+                }
+
+            vision = VisionTranscriber(cfg, transcribe_fn=fake_vision)
+            eng = SyncEngine(cfg, cloud=cloud, vision=vision)
+
+            # 4a. remarkable_read on 2-page notebook (page 1 scrolled 4 screens, page 2 ordinary 1 screen)
+            rd = eng.agent_read_document(nb_id, pages="1-2", include_images=True, transcribe=True)
+            self.assertEqual(len(rd["pages"]), 2)
+            p1_out, p2_out = rd["pages"]
+
+            self.assertEqual(p1_out["screens"], 4)
+            self.assertTrue(p1_out.get("scrolled"))
+            self.assertEqual(p1_out["vertical_scroll"], 6897.0)
+            self.assertEqual(len(p1_out["image_paths"]), 4)
+            self.assertEqual(p1_out["image_path"], p1_out["image_paths"][0])
+            for sp in p1_out["image_paths"]:
+                self.assertTrue(Path(sp).is_file())
+            self.assertTrue(self._has_dark_ink(Path(p1_out["image_paths"][-1]).read_bytes()))
+            p1_tr = p1_out["handwriting"][0]["transcription"]
+            for sec in ("Section 1", "Section 2", "Section 3", "Section 4"):
+                self.assertIn(sec, p1_tr)
+            self.assertTrue(p1_out["handwriting"][0]["needs_review"])
+            self.assertEqual(p1_out["handwriting"][0]["screens"], 4)
+
+            # Page 2: ordinary 1-screen page stays identical
+            self.assertEqual(p2_out["screens"], 1)
+            self.assertNotIn("scrolled", p2_out)
+            self.assertEqual(len(p2_out["image_paths"]), 1)
+            self.assertIn("p2_", Path(p2_out["image_path"]).name)
+            self.assertNotIn("_s01_", Path(p2_out["image_path"]).name)
+            self.assertIn("Section 5", p2_out["handwriting"][0]["transcription"])
+
+            # 4b. remarkable_annotations covers all 4 screens
+            ann = eng.agent_annotations(nb_id, transcribe=True, include_images=True)
+            hw_items = [a for a in ann["annotations"] if a["kind"] == "handwriting_page"]
+            self.assertEqual(len(hw_items), 2)
+            self.assertEqual(hw_items[0]["screens"], 4)
+            self.assertTrue(hw_items[0].get("scrolled"))
+            self.assertEqual(len(hw_items[0]["image_paths"]), 4)
+            for sec in ("Section 1", "Section 2", "Section 3", "Section 4"):
+                self.assertIn(sec, hw_items[0]["transcription"])
+            self.assertEqual(hw_items[1]["screens"], 1)
+
+            # 4c. remarkable_export format=png -> 4 slices for p1, 1 plain file for p2
+            ex_png = eng.agent_export(nb_id, fmt="png", pages="1-2", output_path="Exports/long_pngs")
+            self.assertEqual(ex_png["page_screens"], {"1": 4, "2": 1})
+            self.assertEqual(len(ex_png["files"]), 5)
+            basenames = [Path(f).name for f in ex_png["files"]]
+            self.assertEqual(
+                basenames,
+                [
+                    "Long Essay_p001_s01.png",
+                    "Long Essay_p001_s02.png",
+                    "Long Essay_p001_s03.png",
+                    "Long Essay_p001_s04.png",
+                    "Long Essay_p002.png",
+                ],
+            )
+            self.assertTrue(self._has_dark_ink(Path(ex_png["files"][3]).read_bytes()))
+
+            # 4d. remarkable_export format=pdf -> tall continuous page 1 + normal page 2
+            ex_pdf = eng.agent_export(nb_id, fmt="pdf", pages="1-2", output_path="Exports/long.pdf")
+            self.assertEqual(ex_pdf["page_count"], 2)
+            self.assertEqual(ex_pdf["page_screens"], {"1": 4, "2": 1})
+            out_pdf = pymupdf.open(ex_pdf["path"])
+            try:
+                self.assertEqual(len(out_pdf), 2)
+                r1, r2 = out_pdf[0].rect, out_pdf[1].rect
+                self.assertGreater(r1.height, r2.height * 2.8)
+                self.assertAlmostEqual(r1.width, r2.width, delta=1.0)
+                pix1 = out_pdf[0].get_pixmap(dpi=150, alpha=False)
+                p1_img = Image.frombytes("RGB", (pix1.width, pix1.height), pix1.samples)
+                p1_buf = io.BytesIO()
+                p1_img.save(p1_buf, format="PNG")
+                self.assertTrue(self._has_dark_ink(p1_buf.getvalue(), y_frac_start=0.88, y_frac_end=1.0))
+            finally:
+                out_pdf.close()
+
+            # 4e. remarkable_export format=markdown AND automatic vault sync
+            ex_md = eng.agent_export(nb_id, fmt="markdown", output_path="Exports/long.md", transcribe=True)
+            md_text = ex_md["markdown"]
+            self.assertIn("*Scrolled page · 4 screens*", md_text)
+            for k in range(1, 5):
+                self.assertIn(f"![Page 1 ({k}/4)]", md_text)
+            self.assertIn("![Page 2]", md_text)
+            for sec in ("Section 1", "Section 2", "Section 3", "Section 4", "Section 5"):
+                self.assertIn(sec, md_text)
+
+            sync_out = eng.sync_single_doc_to_vault(nb_id)
+            vault_note = (cfg.vault_root / sync_out["path"]).read_text(encoding="utf-8")
+            self.assertIn("*Scrolled page · 4 screens*", vault_note)
+            self.assertIn("Section 4 handwritten paragraph.", vault_note)
+
+            # 4f. PDF with normal verticalScroll (~2497) stays 1 screen; scrolled inserted page gets 4 screens
+            rd_pdf = eng.agent_read_document(pdf_id, pages="1-2", include_images=True, transcribe=True)
+            self.assertEqual(rd_pdf["pages"][0]["screens"], 1)
+            self.assertNotIn("scrolled", rd_pdf["pages"][0])
+            self.assertEqual(rd_pdf["pages"][1]["screens"], 4)
+            self.assertTrue(rd_pdf["pages"][1].get("scrolled"))
+            self.assertEqual(len(rd_pdf["pages"][1]["image_paths"]), 4)
+            ins_tr = rd_pdf["pages"][1]["handwriting"][0]["transcription"]
+            for sec in ("Section 6", "Section 7", "Section 8", "Section 9"):
+                self.assertIn(sec, ins_tr)
+
+            # 4g. Managed doc pull (Commonplace path): inserted page gets tall ink_image + full 4-screen transcription
+            eng.cloud.mirror(force=True)
+            doc_obj = eng.cloud.cached_tree.docs[pdf_id]
+            mrec: dict[str, Any] = {"external_id": "paper-1", "doc_id": pdf_id, "device_model": "paper_pro"}
+            eng._pull_managed_doc("alpha:paper-1", mrec, doc_obj, hash_changed=True)
+            ins_anns = [a for a in mrec.get("annotations") or [] if a["kind"] == "inserted_page"]
+            self.assertEqual(len(ins_anns), 1)
+            for sec in ("Section 6", "Section 7", "Section 8", "Section 9"):
+                self.assertIn(sec, ins_anns[0]["transcription"])
+            ink_file = cfg.vault_root / ins_anns[0]["ink_image"]
+            self.assertTrue(ink_file.is_file())
+            with Image.open(ink_file) as ink_img:
+                self.assertGreater(ink_img.height, 3900)
+            self.assertTrue(self._has_dark_ink(ink_file.read_bytes(), y_frac_start=0.88, y_frac_end=1.0))
+        finally:
+            mock_cloud.stop()
+
+    def test_push_managed_doc_place_clears_stale_place_and_tracks_tablet_page(self) -> None:
+        """push_managed_doc_place clears rec['place'], exposes tablet_page, ignores echo_of_push,
+        records genuine subsequent tablet moves, and reconciles pre-existing stale places on reload."""
+        import pymupdf
+
+        mock_cloud = MockRemarkableCloud()
+        cloud_url = mock_cloud.start()
+        try:
+            cfg = self._make_config(mock_cloud_url=cloud_url)
+            cloud = RemarkableCloudClient(cfg)
+            cloud.register_device(mock_cloud.valid_code)
+            eng = SyncEngine(cfg, cloud=cloud, vision=VisionTranscriber(cfg))
+
+            # Build a 5-page PDF and upload as a managed doc
+            pdf_doc = pymupdf.open()
+            for idx in range(1, 6):
+                pg = pdf_doc.new_page(width=400, height=600)
+                pg.insert_text((40, 60), f"Page {idx} opening paragraph text.")
+            pdf_bytes = pdf_doc.tobytes()
+            pdf_doc.close()
+
+            doc_id = cloud.upload_document(
+                pdf_bytes, name="Pull Lifecycle Test", file_type="pdf", parent_id="", page_count=5
+            ).doc_id
+            eng.mark_agent_created(doc_id)
+
+            page_map_path = cfg.private_dir / "test_pull_lifecycle.map.json"
+            page_map = {
+                "para_to_page": {f"p{i}": i for i in range(1, 6)},
+                "pages": {
+                    str(i): [{"para_id": f"p{i}", "first_line": f"Page {i} opening paragraph text."}]
+                    for i in range(1, 6)
+                },
+            }
+            page_map_path.write_text(json.dumps(page_map), encoding="utf-8")
+
+            key = "reading:book-lifecycle"
+            eng._state.setdefault("managed_docs", {})[key] = {
+                "key": key,
+                "consumer": "reading",
+                "external_id": "book-lifecycle",
+                "doc_id": doc_id,
+                "title": "Pull Lifecycle Test",
+                "filename": "pull.pdf",
+                "format": "pdf",
+                "folder": "Loam",
+                "finished_folder": "Loam/Finished",
+                "device_model": "paper_pro",
+                "uploaded_at": "2026-12-01T00:00:00Z",
+                "last_synced_at": "2026-12-01T00:00:00Z",
+                "last_doc_hash": "",
+                "last_rm_page": 1,
+                "last_rm_place_ts": "2026-12-01T00:00:00Z",
+                "place": None,
+                "last_pushed_at": None,
+                "last_pushed_page": None,
+                "on_device": True,
+                "removed_on_device": False,
+                "in_finished": False,
+                "marked_finished": False,
+                "fallback_page": None,
+                "state": "synced",
+                "state_updated_at": "2026-12-01T00:00:00Z",
+                "page_map_path": str(page_map_path),
+                "anchor_cache_path": None,
+                "revision": 1,
+                "annotations_revision": 0,
+                "annotations_hash": "",
+                "annotations": [],
+            }
+            eng._save_state()
+
+            # 1. Tablet moves to page 2 -> sync_all records rec["place"] at page 2 and tablet_page == 2
+            cloud.set_reading_place(doc_id, pdf_page=2)
+            eng.run_sync(force=True)
+            rec = eng._state["managed_docs"][key]
+            self.assertIsNotNone(rec["place"])
+            self.assertEqual(rec["place"]["page"], 2)
+            pub = eng._public_managed_doc(rec, include_annotations=False)
+            self.assertEqual(pub["tablet_page"], 2)
+            self.assertEqual(pub["place"]["page"], 2)
+
+            # 2. Phone pushes page 4 in write mode -> clears rec["place"], sets tablet_page == 4
+            push_res = eng.push_managed_doc_place(
+                "reading",
+                "book-lifecycle",
+                para_id="p4",
+                updated_at="2099-01-01T00:00:00Z",
+            )
+            self.assertTrue(push_res["ok"])
+            self.assertEqual(push_res["mode"], "write")
+            self.assertEqual(push_res["page"], 4)
+            self.assertEqual(push_res["tablet_page"], 4)
+            rec = eng._state["managed_docs"][key]
+            self.assertIsNone(rec["place"])
+            self.assertEqual(rec["last_pushed_page"], 4)
+            pub = eng._public_managed_doc(rec, include_annotations=False)
+            self.assertIsNone(pub["place"])
+            self.assertEqual(pub["tablet_page"], 4)
+
+            # 3. Subsequent poll while tablet is on pushed page 4 -> echo_of_push, does NOT re-create rec["place"]
+            eng.run_sync(force=True)
+            rec = eng._state["managed_docs"][key]
+            self.assertIsNone(rec["place"])
+            self.assertEqual(rec["last_pushed_page"], 4)
+            self.assertEqual(eng._public_managed_doc(rec, include_annotations=False)["tablet_page"], 4)
+
+            # 4. Real move on tablet to page 5 -> creates a fresh rec["place"] at page 5 and clears last_pushed_page
+            cloud.set_reading_place(doc_id, pdf_page=5)
+            eng.run_sync(force=True)
+            rec = eng._state["managed_docs"][key]
+            self.assertIsNotNone(rec["place"])
+            self.assertEqual(rec["place"]["page"], 5)
+            self.assertEqual(rec["place"]["para_id"], "p5")
+            self.assertIsNone(rec["last_pushed_page"])
+            self.assertEqual(eng._public_managed_doc(rec, include_annotations=False)["tablet_page"], 5)
+
+            # 5. Fallback-mode push also clears rec["place"] while preserving tablet_page as last_rm_page
+            cfg.set_setting("place_mode", "fallback")
+            fb_res = eng.push_managed_doc_place(
+                "reading",
+                "book-lifecycle",
+                para_id="p3",
+                updated_at="2099-01-02T00:00:00Z",
+            )
+            self.assertTrue(fb_res["ok"])
+            self.assertEqual(fb_res["mode"], "fallback")
+            self.assertEqual(fb_res["fallback_page"], 3)
+            rec = eng._state["managed_docs"][key]
+            self.assertIsNone(rec["place"])
+            self.assertEqual(eng._public_managed_doc(rec, include_annotations=False)["tablet_page"], 5)
+
+            # 6. Reload reconciles pre-existing stale rec["place"] superseded by last_pushed_at
+            cfg.set_setting("place_mode", "write")
+            eng._state["managed_docs"][key].update({
+                "fallback_page": None,
+                "last_rm_page": 2,
+                "last_rm_place_ts": "2026-12-06T18:51:36Z",
+                "place": {"page": 2, "para_id": "p2", "first_line": "Old", "at": "2026-12-06T18:51:36Z"},
+                "last_pushed_at": "2026-12-07T17:05:57Z",
+                "last_pushed_page": 4,
+            })
+            eng._save_state()
+            eng2 = SyncEngine(cfg, cloud=cloud, vision=VisionTranscriber(cfg))
+            rec2 = eng2._state["managed_docs"][key]
+            self.assertIsNone(rec2["place"])
+            self.assertEqual(eng2._public_managed_doc(rec2, include_annotations=False)["tablet_page"], 4)
+        finally:
+            mock_cloud.stop()
+
+    def test_vision_retries_transient_error_and_caches_only_success(self) -> None:
+        cfg = self._make_config()
+        calls = {"n": 0}
+
+        def flaky(_png: bytes, _ctx: str) -> dict[str, Any]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise TimeoutError("The read operation timed out")
+            if calls["n"] == 2:
+                return {"transcription": "", "confident": True}
+            return {"transcription": "Handwritten note recovered", "confident": True}
+
+        vt = VisionTranscriber(cfg, transcribe_fn=flaky, max_retries=2, retry_delay=0.0)
+        res = vt.transcribe(b"fake-png-1", kind="inserted_page")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res["transcription"], "Handwritten note recovered")
+        self.assertIsNone(res.get("error"))
+        # Second call hits cache
+        res2 = vt.transcribe(b"fake-png-1", kind="inserted_page")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res2["transcription"], "Handwritten note recovered")
+
+    def test_vision_exhausted_retries_returns_error_and_does_not_cache(self) -> None:
+        cfg = self._make_config()
+        calls = {"n": 0}
+
+        def always_timeout(_png: bytes, _ctx: str) -> dict[str, Any]:
+            calls["n"] += 1
+            raise TimeoutError("The read operation timed out")
+
+        vt = VisionTranscriber(cfg, transcribe_fn=always_timeout, max_retries=2, retry_delay=0.0)
+        res = vt.transcribe(b"fake-png-2", kind="inserted_page")
+        self.assertEqual(calls["n"], 3)
+        self.assertIsNone(res["transcription"])
+        self.assertTrue(res["needs_review"])
+        self.assertIn("timed out", res["error"])
+        # Not cached: a subsequent call retries again
+        res2 = vt.transcribe(b"fake-png-2", kind="inserted_page")
+        self.assertEqual(calls["n"], 6)
+        self.assertIn("timed out", res2["error"])
+
+    def test_vision_empty_response_exhausted_reports_error_and_ignores_poisoned_cache(self) -> None:
+        cfg = self._make_config()
+        # Pre-seed a poisoned cache entry with error
+        img = b"fake-png-3"
+        img_hash = hashlib.sha256(img).hexdigest()[:24]
+        ctx_hash = hashlib.sha256(b"").hexdigest()[:12]
+        key = f"inserted_page:{img_hash}:{ctx_hash}"
+        cfg.cache_dir.mkdir(parents=True, exist_ok=True)
+        cfg.transcriptions_path.write_text(
+            json.dumps({key: {"transcription": None, "needs_review": True, "error": "old timeout"}}),
+            encoding="utf-8",
+        )
+
+        calls = {"n": 0}
+
+        def always_empty(_png: bytes, _ctx: str) -> dict[str, Any]:
+            calls["n"] += 1
+            return {"transcription": "", "confident": True}
+
+        vt = VisionTranscriber(cfg, transcribe_fn=always_empty, max_retries=1, retry_delay=0.0)
+        res = vt.transcribe(img, kind="inserted_page")
+        self.assertEqual(calls["n"], 2)
+        self.assertIsNone(res["transcription"])
+        self.assertTrue(res["needs_review"])
+        self.assertIn("empty", res["error"].lower())
+
+    def test_read_document_and_vault_markdown_surface_transcription_error(self) -> None:
+        mock_cloud = MockRemarkableCloud()
+        cloud_url = mock_cloud.start()
+        try:
+            cfg = self._make_config(mock_cloud_url=cloud_url)
+            cloud = RemarkableCloudClient(cfg)
+            cloud.register_device("pair1234")
+
+            nb_id = str(uuid.uuid4())
+            p1 = str(uuid.uuid4())
+            p_meta = make_document_metadata("Error Test Notebook", parent="", doc_type="DocumentType")
+            p_content = make_document_content("notebook", page_count=1)
+            p_content["pages"] = [p1]
+            p_rec = DocRecord(doc_id=nb_id, metadata=p_meta, content=p_content)
+            for fn, b in [
+                (f"{nb_id}.metadata", encode_json_bytes(p_meta)),
+                (f"{nb_id}.content", encode_json_bytes(p_content)),
+                (f"{nb_id}/{p1}.rm", b"dummy-rm"),
+            ]:
+                h = sha256_hex(b)
+                mock_cloud.blobs[h] = b
+                p_rec.files.append(FileEntry(h, "0", fn, 0, len(b)))
+            mock_cloud.seed_doc(p_rec)
+
+            def fail_vision(_png: bytes, _ctx: str) -> dict[str, Any]:
+                raise TimeoutError("The read operation timed out")
+
+            vt = VisionTranscriber(cfg, transcribe_fn=fail_vision, max_retries=1, retry_delay=0.0)
+            eng = SyncEngine(cfg, cloud=cloud, vision=vt)
+
+            from unittest import mock
+            from rm_parser import ParsedRmPage, StrokeItem
+            import sync_engine as se_mod
+
+            fake_page = ParsedRmPage(
+                canvas_width=1404,
+                canvas_height=1872,
+                detected_model="rm2",
+                highlights=[],
+                highlighter_strokes=[],
+                stroke_groups=[],
+                typed_text="",
+                writing_strokes=[
+                    StrokeItem(
+                        tool=2,
+                        color=0,
+                        color_rgba=(0, 0, 0, 255),
+                        thickness_scale=2.0,
+                        points=[(200.0, 200.0, 2.0), (400.0, 200.0, 2.0)],
+                        bbox=(200.0, 200.0, 400.0, 200.0),
+                        is_highlighter=False,
+                        raw_points=[(-100.0, 200.0, 2.0), (100.0, 200.0, 2.0)],
+                    )
+                ]
+            )
+            with mock.patch.object(se_mod, "parse_rm_bytes", return_value=fake_page):
+                read_res = eng.agent_read_document(nb_id, pages="1", transcribe=True)
+                self.assertEqual(len(read_res["pages"]), 1)
+                hw = read_res["pages"][0]["handwriting"]
+                self.assertEqual(len(hw), 1)
+                self.assertIsNone(hw[0]["transcription"])
+                self.assertTrue(hw[0]["needs_review"])
+                self.assertIn("timed out", hw[0].get("transcription_error", ""))
+
+                doc = cloud.cached_tree.docs[nb_id]
+                md = eng._render_document_markdown(doc, note_dir=cfg.notebooks_dir, transcribe=True, save_ink=False)
+                self.assertIn("*[Transcription failed:", md)
+                self.assertIn("timed out", md)
+        finally:
+            mock_cloud.stop()
 
 
 if __name__ == "__main__":

@@ -257,11 +257,17 @@ def cluster_strokes(
         if ri != rj:
             parent[ri] = rj
 
-    for i in range(n):
+    order = sorted(range(n), key=lambda idx: strokes[idx].bbox[1])
+    for pos_i in range(n):
+        i = order[pos_i]
         ax0, ay0, ax1, ay1 = strokes[i].bbox
-        for j in range(i + 1, n):
+        y_limit = ay1 + pad_y
+        for pos_j in range(pos_i + 1, n):
+            j = order[pos_j]
             bx0, by0, bx1, by1 = strokes[j].bbox
-            if ax0 - pad_x <= bx1 and bx0 - pad_x <= ax1 and ay0 - pad_y <= by1 and by0 - pad_y <= ay1:
+            if by0 > y_limit:
+                break
+            if ax0 - pad_x <= bx1 and bx0 - pad_x <= ax1 and ay0 - pad_y <= by1:
                 union(i, j)
 
     buckets: dict[int, list[StrokeItem]] = {}
@@ -434,7 +440,230 @@ def parse_rm_bytes(
     )
 
 
-# -------- PNG Rendering (stroke crops & full page composites) --------
+# -------- Scrolled Page Extent, Slicing & PNG Rendering --------
+
+DEFAULT_BOTTOM_PAD_PX = 60
+_BEZEL_TOLERANCE_PX = 16
+
+
+@dataclass(frozen=True)
+class PageExtent:
+    canvas_width: int
+    canvas_height: int
+    content_height: int
+    ink_max_y: float
+    scrolled: bool
+    screens: int
+    vertical_scroll: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "canvas_width": self.canvas_width,
+            "canvas_height": self.canvas_height,
+            "content_height": self.content_height,
+            "ink_max_y": round(self.ink_max_y, 1),
+            "scrolled": self.scrolled,
+            "screens": self.screens,
+        }
+        if self.vertical_scroll is not None:
+            out["vertical_scroll"] = round(self.vertical_scroll, 1)
+        return out
+
+
+@dataclass(frozen=True)
+class PageSliceWindow:
+    index: int          # 1-based slice index
+    total: int          # total slices on this page
+    y_start: float      # canvas pixel y start
+    y_end: float        # canvas pixel y end
+    overlap_top: bool = False  # True only if no zero-crossing whitespace gap existed above this slice
+    gap_above: float = 0.0     # whitespace gap height (canvas px) above this slice when overlap_top is False
+
+
+@dataclass
+class RenderedPageSlice:
+    index: int
+    total: int
+    y_start: float
+    y_end: float
+    overlap_top: bool
+    gap_above: float
+    png_bytes: bytes
+    width: int
+    height: int
+    has_writing: bool
+
+
+def _collect_ink_y_intervals(parsed: ParsedRmPage | None) -> list[tuple[float, float]]:
+    if parsed is None:
+        return []
+    intervals: list[tuple[float, float]] = []
+    for s in parsed.writing_strokes:
+        intervals.append((float(s.bbox[1]), float(s.bbox[3])))
+    for s in parsed.highlighter_strokes:
+        intervals.append((float(s.bbox[1]), float(s.bbox[3])))
+    for hl in parsed.highlights:
+        for _rx, ry, _rw, rh in hl.rects:
+            intervals.append((float(ry), float(ry + rh)))
+    return intervals
+
+
+def page_vertical_extent(
+    parsed: ParsedRmPage | None,
+    *,
+    device_model: str = "paper_pro",
+    vertical_scroll: float | None = None,
+    bottom_pad: int = DEFAULT_BOTTOM_PAD_PX,
+) -> PageExtent:
+    """Measure a free-canvas (notebook / inserted) page's vertical ink extent and screen count.
+
+    Ordinary single-screen pages (no ink extending past the first screen) always return
+    `scrolled=False`, `screens=1`, and `content_height == canvas_height` so they render
+    identically to fixed single-screen pages.
+    """
+    spec = spec_for_model(device_model)
+    cw = parsed.canvas_width if parsed else spec.px_width
+    ch = parsed.canvas_height if parsed else spec.px_height
+    intervals = _collect_ink_y_intervals(parsed)
+    ink_max_y = max((iv[1] for iv in intervals), default=0.0)
+
+    has_scroll_hint = bool(vertical_scroll is not None and vertical_scroll > ch)
+    if ink_max_y <= ch or (not has_scroll_hint and ink_max_y <= ch + _BEZEL_TOLERANCE_PX):
+        return PageExtent(
+            canvas_width=cw,
+            canvas_height=ch,
+            content_height=ch,
+            ink_max_y=ink_max_y,
+            scrolled=False,
+            screens=1,
+            vertical_scroll=vertical_scroll,
+        )
+
+    content_h = max(ch, int(math.ceil(ink_max_y + max(0, bottom_pad))))
+    screens = max(2, int(math.ceil(content_h / max(1, ch))))
+    return PageExtent(
+        canvas_width=cw,
+        canvas_height=ch,
+        content_height=content_h,
+        ink_max_y=ink_max_y,
+        scrolled=True,
+        screens=screens,
+        vertical_scroll=vertical_scroll,
+    )
+
+
+def plan_page_slices(
+    parsed: ParsedRmPage | None,
+    *,
+    device_model: str = "paper_pro",
+    vertical_scroll: float | None = None,
+    bottom_pad: int = DEFAULT_BOTTOM_PAD_PX,
+) -> tuple[PageExtent, list[PageSliceWindow]]:
+    """Split a scrolled free-canvas page into screen-sized slices at natural whitespace gaps.
+
+    - Ordinary 1-screen pages return a single `[0, canvas_height]` window (identical to today).
+    - Barely-scrolled pages (`<= 1.15` screens) stay in one slightly taller image instead of
+      creating a tiny orphan tail slice.
+    - Longer scrolled pages cut at the widest zero-crossing horizontal whitespace gap near
+      each screen boundary (avoiding split letters and duplicated lines). When a tall stroke
+      or drawing spans the entire cut window, falls back to the minimum-crossing cut with a
+      small vertical overlap (`~8%` of screen height) and sets `overlap_top=True`.
+    """
+    ext = page_vertical_extent(
+        parsed,
+        device_model=device_model,
+        vertical_scroll=vertical_scroll,
+        bottom_pad=bottom_pad,
+    )
+    ch = max(1, ext.canvas_height)
+    if (not ext.scrolled) or ext.content_height <= int(round(ch * 1.15)):
+        return ext, [
+            PageSliceWindow(
+                index=1,
+                total=1,
+                y_start=0.0,
+                y_end=float(ext.content_height),
+                overlap_top=False,
+                gap_above=0.0,
+            )
+        ]
+
+    intervals = _collect_ink_y_intervals(parsed)
+    intervals.sort(key=lambda iv: (iv[0], iv[1]))
+    merged: list[list[float]] = []
+    for y0, y1 in intervals:
+        if not merged or y0 > merged[-1][1]:
+            merged.append([y0, y1])
+        else:
+            merged[-1][1] = max(merged[-1][1], y1)
+
+    gaps: list[tuple[float, float]] = []
+    for i in range(len(merged) - 1):
+        g0, g1 = merged[i][1], merged[i + 1][0]
+        if g1 > g0:
+            gaps.append(((g0 + g1) * 0.5, g1 - g0))
+
+    raw_windows: list[tuple[float, float, bool, float]] = []
+    y = 0.0
+    overlap_top = False
+    gap_above = 0.0
+    bottom = float(ext.content_height)
+    min_step = ch * 0.40
+
+    while y < bottom:
+        if bottom - y <= ch * 1.10:
+            raw_windows.append((y, bottom, overlap_top, gap_above))
+            break
+
+        lo = y + ch * 0.70
+        hi = min(bottom - ch * 0.10, y + ch * 1.00)
+        if hi <= lo:
+            raw_windows.append((y, bottom, overlap_top, gap_above))
+            break
+
+        cands = [g for g in gaps if lo <= g[0] <= hi]
+        if cands:
+            # Prefer wider whitespace gaps (paragraph breaks over tight line gaps, capped at 120px)
+            # and break ties toward fuller screen-height slices.
+            best_mid, best_width = max(cands, key=lambda g: (min(g[1], 120.0), g[0]))
+            raw_windows.append((y, best_mid, overlap_top, gap_above))
+            y = max(y + min_step, best_mid)
+            overlap_top = False
+            gap_above = best_width
+        else:
+            # No zero-crossing gap (e.g. a tall vertical sketch or bracket): pick minimum-crossing cut
+            # and add a small vertical overlap so split strokes stay readable in context.
+            preferred = y + ch * 0.92
+            best_y = preferred
+            best_score: tuple[int, float] | None = None
+            sample_y = lo
+            while sample_y <= hi:
+                crossings = sum(1 for a, b in intervals if a < sample_y < b)
+                score = (crossings, abs(sample_y - preferred))
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_y = sample_y
+                sample_y += 16.0
+            raw_windows.append((y, best_y, overlap_top, gap_above))
+            overlap = min(ch * 0.08, (best_y - y) * 0.25)
+            y = max(y + min_step, best_y - overlap)
+            overlap_top = True
+            gap_above = 0.0
+
+    total = len(raw_windows)
+    slices = [
+        PageSliceWindow(
+            index=idx + 1,
+            total=total,
+            y_start=ys,
+            y_end=ye,
+            overlap_top=ov,
+            gap_above=ga,
+        )
+        for idx, (ys, ye, ov, ga) in enumerate(raw_windows)
+    ]
+    return ext, slices
+
 
 def _stroke_rgb(s: StrokeItem) -> tuple[int, int, int]:
     if s.color_rgba and len(s.color_rgba) >= 3:
@@ -484,6 +713,127 @@ def render_stroke_group_png(
     return buf.getvalue()
 
 
+_HL_RGB_MAP: dict[str, tuple[int, int, int, int]] = {
+    "yellow": (255, 232, 92, 92),
+    "green": (122, 224, 134, 92),
+    "pink": (244, 148, 212, 92),
+    "blue": (146, 212, 252, 92),
+    "orange": (255, 184, 118, 92),
+    "gray": (184, 184, 184, 80),
+    "cyan": (118, 222, 240, 92),
+    "magenta": (228, 132, 216, 92),
+}
+
+
+def _draw_rm_overlay(
+    overlay: Image.Image,
+    parsed: ParsedRmPage,
+    *,
+    cw: int,
+    sx: float,
+    sy: float,
+    use_pdf_transform: bool = False,
+    rm_scale: float = 1.0,
+    x_off: float = 0.0,
+    y_min: float | None = None,
+    y_max: float | None = None,
+    y_shift: float = 0.0,
+) -> None:
+    odraw = ImageDraw.Draw(overlay)
+    half_cw = cw / 2.0
+
+    # 1. GlyphRange highlights (translucent)
+    for hl in parsed.highlights:
+        rgba = _HL_RGB_MAP.get(hl.color, (255, 232, 92, 92))
+        if use_pdf_transform:
+            rlist = hl.raw_rects or [(rx - half_cw, ry, rw, rh) for rx, ry, rw, rh in hl.rects]
+            for rx, ry, rw, rh in rlist:
+                x0 = x_off + rx * rm_scale
+                y0 = ry * rm_scale
+                x1 = x_off + (rx + rw) * rm_scale
+                y1 = (ry + rh) * rm_scale
+                odraw.rectangle([x0, y0, x1, y1], fill=rgba)
+        else:
+            for rx, ry, rw, rh in hl.rects:
+                if y_min is not None and ry + rh < y_min:
+                    continue
+                if y_max is not None and ry > y_max:
+                    continue
+                odraw.rectangle(
+                    [rx * sx, (ry + y_shift) * sy, (rx + rw) * sx, (ry + rh + y_shift) * sy],
+                    fill=rgba,
+                )
+
+    def _map_pts(stroke: StrokeItem) -> list[tuple[float, float]]:
+        if use_pdf_transform:
+            rpts = stroke.raw_points or [(p[0] - half_cw, p[1], p[2]) for p in stroke.points]
+            return [(x_off + p[0] * rm_scale, p[1] * rm_scale) for p in rpts]
+        return [(p[0] * sx, (p[1] + y_shift) * sy) for p in stroke.points]
+
+    # 2. Freehand highlighter strokes
+    for s in parsed.highlighter_strokes:
+        if y_min is not None and s.bbox[3] < y_min:
+            continue
+        if y_max is not None and s.bbox[1] > y_max:
+            continue
+        rgb = _stroke_rgb(s)
+        rgba = (rgb[0], rgb[1], rgb[2], 78)
+        pts = _map_pts(s)
+        for i in range(len(pts) - 1):
+            w = max(6, int(round(s.points[i][2] * 1.4 * sx)))
+            odraw.line([pts[i], pts[i + 1]], fill=rgba, width=w)
+
+    # 3. Writing ink strokes
+    for s in parsed.writing_strokes:
+        if y_min is not None and s.bbox[3] < y_min:
+            continue
+        if y_max is not None and s.bbox[1] > y_max:
+            continue
+        rgb = _stroke_rgb(s)
+        rgba = (rgb[0], rgb[1], rgb[2], 245)
+        pts = _map_pts(s)
+        if len(pts) == 1:
+            r = max(1.5, s.points[0][2] * 0.4 * sx)
+            odraw.ellipse((pts[0][0] - r, pts[0][1] - r, pts[0][0] + r, pts[0][1] + r), fill=rgba)
+        else:
+            for i in range(len(pts) - 1):
+                w = max(2, int(round(max(1.8, min(7.0, s.points[i][2] * 0.55)) * sx)))
+                odraw.line([pts[i], pts[i + 1]], fill=rgba, width=w)
+
+
+def _render_free_canvas_window(
+    parsed: ParsedRmPage | None,
+    *,
+    cw: int,
+    y_start: float,
+    y_end: float,
+    target_width: int,
+    pad_top: float = 0.0,
+    pad_bottom: float = 0.0,
+) -> tuple[bytes, int, int]:
+    span_h = max(1.0, (y_end - y_start) + pad_top + pad_bottom)
+    out_h = max(1, int(round(target_width * (span_h / max(1, cw)))))
+    base = Image.new("RGB", (target_width, out_h), (252, 250, 246))
+    if parsed is not None:
+        sx = base.width / max(1, cw)
+        sy = base.height / span_h
+        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        _draw_rm_overlay(
+            overlay,
+            parsed,
+            cw=cw,
+            sx=sx,
+            sy=sy,
+            y_min=y_start,
+            y_max=y_end,
+            y_shift=pad_top - y_start,
+        )
+        base = Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
+    buf = io.BytesIO()
+    base.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), base.width, base.height
+
+
 def render_page_png(
     parsed: ParsedRmPage | None,
     *,
@@ -491,8 +841,14 @@ def render_page_png(
     pdf_page_index: int | None = None,
     device_model: str = "paper_pro",
     target_width: int = 1100,
+    vertical_scroll: float | None = None,
 ) -> bytes:
-    """Render a full page PNG (optional PDF page background + highlights + strokes)."""
+    """Render a full page PNG (optional PDF page background + highlights + strokes).
+
+    For free-canvas pages (notebooks and inserted pages without a PDF background),
+    extends vertically to cover the full scrolled ink extent so strokes below the
+    first screen are never clipped. Ordinary one-screen pages render identically.
+    """
     spec = spec_for_model(device_model)
     cw = parsed.canvas_width if parsed else spec.px_width
     ch = parsed.canvas_height if parsed else spec.px_height
@@ -513,87 +869,99 @@ def render_page_png(
                 base = Image.new("RGB", (target_width, out_h), (252, 250, 246))
         finally:
             doc.close()
-    else:
-        out_h = int(round(target_width * (ch / max(1, cw))))
-        base = Image.new("RGB", (target_width, out_h), (252, 250, 246))
 
-    if parsed is None:
+        if parsed is None:
+            buf = io.BytesIO()
+            base.save(buf, format="PNG", optimize=True)
+            return buf.getvalue()
+
+        if pdf_w_pt is not None and pdf_zoom is not None:
+            rm_scale = pdf_zoom / RM_UNITS_PER_PT
+            x_off = (pdf_w_pt * 0.5) * pdf_zoom
+            use_pdf_transform = True
+            sx = rm_scale
+            sy = rm_scale
+        else:
+            use_pdf_transform = False
+            rm_scale = 1.0
+            x_off = 0.0
+            sx = base.width / max(1, cw)
+            sy = base.height / max(1, ch)
+
+        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        _draw_rm_overlay(
+            overlay,
+            parsed,
+            cw=cw,
+            sx=sx,
+            sy=sy,
+            use_pdf_transform=use_pdf_transform,
+            rm_scale=rm_scale,
+            x_off=x_off,
+        )
+        composed = Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
         buf = io.BytesIO()
-        base.save(buf, format="PNG", optimize=True)
+        composed.save(buf, format="PNG", optimize=True)
         return buf.getvalue()
 
-    if pdf_w_pt is not None and pdf_zoom is not None:
-        # Exact Xochitl v3 PDF scene transform: 227 DPI centered at raw x = 0, top at y = 0
-        rm_scale = pdf_zoom / RM_UNITS_PER_PT
-        x_off = (pdf_w_pt * 0.5) * pdf_zoom
-        use_pdf_transform = True
-        sx = rm_scale
-        sy = rm_scale
-    else:
-        use_pdf_transform = False
-        rm_scale = 1.0
-        x_off = 0.0
-        sx = base.width / max(1, cw)
-        sy = base.height / max(1, ch)
+    ext = page_vertical_extent(
+        parsed,
+        device_model=device_model,
+        vertical_scroll=vertical_scroll,
+    )
+    png_bytes, _w, _h = _render_free_canvas_window(
+        parsed,
+        cw=ext.canvas_width,
+        y_start=0.0,
+        y_end=float(ext.content_height),
+        target_width=target_width,
+    )
+    return png_bytes
 
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay)
 
-    # 1. GlyphRange highlights (translucent)
-    hl_rgb_map = {
-        "yellow": (255, 232, 92, 92),
-        "green": (122, 224, 134, 92),
-        "pink": (244, 148, 212, 92),
-        "blue": (146, 212, 252, 92),
-        "orange": (255, 184, 118, 92),
-        "gray": (184, 184, 184, 80),
-        "cyan": (118, 222, 240, 92),
-        "magenta": (228, 132, 216, 92),
-    }
-    half_cw = cw / 2.0
-    for hl in parsed.highlights:
-        rgba = hl_rgb_map.get(hl.color, (255, 232, 92, 92))
-        if use_pdf_transform:
-            rlist = hl.raw_rects or [(rx - half_cw, ry, rw, rh) for rx, ry, rw, rh in hl.rects]
-            for rx, ry, rw, rh in rlist:
-                x0 = x_off + rx * rm_scale
-                y0 = ry * rm_scale
-                x1 = x_off + (rx + rw) * rm_scale
-                y1 = (ry + rh) * rm_scale
-                odraw.rectangle([x0, y0, x1, y1], fill=rgba)
-        else:
-            for rx, ry, rw, rh in hl.rects:
-                odraw.rectangle([rx * sx, ry * sy, (rx + rw) * sx, (ry + rh) * sy], fill=rgba)
-
-    def _map_pts(stroke: StrokeItem) -> list[tuple[float, float]]:
-        if use_pdf_transform:
-            rpts = stroke.raw_points or [(p[0] - half_cw, p[1], p[2]) for p in stroke.points]
-            return [(x_off + p[0] * rm_scale, p[1] * rm_scale) for p in rpts]
-        return [(p[0] * sx, p[1] * sy) for p in stroke.points]
-
-    # 2. Freehand highlighter strokes
-    for s in parsed.highlighter_strokes:
-        rgb = _stroke_rgb(s)
-        rgba = (rgb[0], rgb[1], rgb[2], 78)
-        pts = _map_pts(s)
-        for i in range(len(pts) - 1):
-            w = max(6, int(round(s.points[i][2] * 1.4 * sx)))
-            odraw.line([pts[i], pts[i + 1]], fill=rgba, width=w)
-
-    # 3. Writing ink strokes
-    for s in parsed.writing_strokes:
-        rgb = _stroke_rgb(s)
-        rgba = (rgb[0], rgb[1], rgb[2], 245)
-        pts = _map_pts(s)
-        if len(pts) == 1:
-            r = max(1.5, s.points[0][2] * 0.4 * sx)
-            odraw.ellipse((pts[0][0] - r, pts[0][1] - r, pts[0][0] + r, pts[0][1] + r), fill=rgba)
-        else:
-            for i in range(len(pts) - 1):
-                w = max(2, int(round(max(1.8, min(7.0, s.points[i][2] * 0.55)) * sx)))
-                odraw.line([pts[i], pts[i + 1]], fill=rgba, width=w)
-
-    composed = Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
-    buf = io.BytesIO()
-    composed.save(buf, format="PNG", optimize=True)
-    return buf.getvalue()
+def render_page_slices(
+    parsed: ParsedRmPage | None,
+    *,
+    device_model: str = "paper_pro",
+    target_width: int = 1000,
+    vertical_scroll: float | None = None,
+) -> tuple[PageExtent, list[RenderedPageSlice]]:
+    """Render a free-canvas page as one PNG (single-screen) or screen-sized slices (scrolled)."""
+    ext, windows = plan_page_slices(
+        parsed,
+        device_model=device_model,
+        vertical_scroll=vertical_scroll,
+    )
+    out: list[RenderedPageSlice] = []
+    for idx, win in enumerate(windows):
+        next_is_overlap = (idx + 1 < len(windows)) and windows[idx + 1].overlap_top
+        pad_top = 16.0 if (win.total > 1 and win.y_start > 0.0 and not win.overlap_top) else 0.0
+        pad_bottom = 16.0 if (win.total > 1 and idx + 1 < len(windows) and not next_is_overlap) else 0.0
+        png_bytes, w, h = _render_free_canvas_window(
+            parsed,
+            cw=ext.canvas_width,
+            y_start=win.y_start,
+            y_end=win.y_end,
+            target_width=target_width,
+            pad_top=pad_top,
+            pad_bottom=pad_bottom,
+        )
+        has_writing = bool(
+            parsed is not None
+            and any(s.bbox[3] >= win.y_start and s.bbox[1] <= win.y_end for s in parsed.writing_strokes)
+        )
+        out.append(
+            RenderedPageSlice(
+                index=win.index,
+                total=win.total,
+                y_start=win.y_start,
+                y_end=win.y_end,
+                overlap_top=win.overlap_top,
+                gap_above=win.gap_above,
+                png_bytes=png_bytes,
+                width=w,
+                height=h,
+                has_writing=has_writing,
+            )
+        )
+    return ext, out
