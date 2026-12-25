@@ -68,13 +68,14 @@ _CLS_BOX_RE = re.compile(r"(?:^|[-_])(box|boxc|sidebar|callout|aside[-_]?box|sha
 _CLS_BREAK_RE = re.compile(r"(?:space[-_]?break|scene[-_]?break|section[-_]?break|space[-_]?ornament|ornament|asterism|divider|dingbat|line[-_]?space)", re.IGNORECASE)
 _CLS_NO_INDENT_RE = re.compile(r"(?:no[-_]?indent|full[-_]?out|flush|opener|first[-_]?para|\bfirst\b|para[-_]?no[-_]?indent|body[-_]?first|tx1|\btx\b|noindent)", re.IGNORECASE)
 _CLS_VERSE_RE = re.compile(r"(?:^|[-_])(verse|poem|stanza|poetry|lyric)(?:$|[-_0-9])", re.IGNORECASE)
-_CLS_FOOTNOTE_RE = re.compile(r"(?:footnote|endnote|\bnote\d*\b|fn[-_]?text|en[-_]?text|bib[-_]?item|bibliography)", re.IGNORECASE)
+_CLS_FOOTNOTE_RE = re.compile(r"(?:footnote|endnote|\bnote\d*\b|fn[-_]?note|fn[-_]?text|en[-_]?text|bib[-_]?item|bibliography)", re.IGNORECASE)
 _CLS_TABLE_CAP_RE = re.compile(r"(?:table[-_]?cap|table[-_]?title|tab[-_]?cap)", re.IGNORECASE)
 _CLS_TABLE_SRC_RE = re.compile(r"(?:table[-_]?source|tab[-_]?source|source[-_]?note)", re.IGNORECASE)
 _CLS_BULLET_RE = re.compile(r"(?:^|[-_])(bullet|list[-_]?item)(?:$|[-_0-9a-z]{0,2}$)", re.IGNORECASE)
 _CLS_DROPCAP_RE = re.compile(r"(?:drop[-_]?cap|opener[-_]?first[-_]?letter|first[-_]?letter|initial[-_]?cap)", re.IGNORECASE)
-_CLS_CHAPTER_NUM_RE = re.compile(r"(?:chapter[-_]?num|chap[-_]?num|part[-_]?num|\bcn\b)", re.IGNORECASE)
-_CLS_CHAPTER_TITLE_RE = re.compile(r"(?:chapter[-_]?title|chap[-_]?title|part[-_]?title|\bct\b)", re.IGNORECASE)
+_CLS_CHAPTER_NUM_RE = re.compile(r"(?:chapter[-_]?num|chap[-_]?num|ch[-_]?num|part[-_]?num|\bcn\b)", re.IGNORECASE)
+_CLS_CHAPTER_TITLE_RE = re.compile(r"(?:chapter[-_]?title|chap[-_]?title|ch[-_]?title|part[-_]?title|\bct\b)", re.IGNORECASE)
+_CLS_SUBTITLE_RE = re.compile(r"(?:sub[-_]?tit(?:le)?|ch[-_]?sub[-_]?tit(?:le)?)", re.IGNORECASE)
 _CLS_SUBHEAD_RE = re.compile(r"(?:sub[-_]?head|sec[-_]?head|head[-_]?[abc]\b|\bsec\d)", re.IGNORECASE)
 _CLS_HEADING_P_RE = re.compile(
     r"(?:chapter|section|endnotes?|notes|sidebar|review[-_]?page|acknowledge|backmatter|about\w+|"
@@ -159,6 +160,79 @@ def _parse_margin_shorthand(val: str) -> tuple[float | None, float | None, float
     if len(vals) == 3:
         return (vals[0], vals[1], vals[2], vals[1])
     return (vals[0], vals[1], vals[2], vals[3])
+
+
+_VISIBLE_BORDER_STYLES = frozenset({
+    "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset",
+})
+_BORDER_LEN_RE = re.compile(r"^(-?\d+(?:\.\d+)?)(?:px|pt|em|rem|ex|cm|mm|in|%)?$")
+
+
+def _border_val_is_visible(val: str | None) -> bool:
+    """Return True only when a CSS border shorthand actually draws a visible border.
+
+    Rejects CSS resets and zero/none shorthands such as `0`, `0px`, `none`, `hidden`,
+    `currentColor none 0`, `currentColor none medium`, `currentColor solid 0`,
+    `0px solid #000`, `1px solid transparent`, and bare `medium` (implicit style `none`).
+    """
+    if not val:
+        return False
+    tokens = re.findall(r"rgba?\([^)]*\)|hsla?\([^)]*\)|[^\s]+", val.strip().lower())
+    if not tokens:
+        return False
+    has_style = False
+    for tok in tokens:
+        if tok in ("none", "hidden", "transparent"):
+            return False
+        if tok in ("inherit", "initial", "unset"):
+            continue
+        if tok in _VISIBLE_BORDER_STYLES:
+            has_style = True
+            continue
+        m = _BORDER_LEN_RE.match(tok)
+        if m:
+            if float(m.group(1)) <= 0.0:
+                return False
+    return has_style
+
+
+def _css_has_visible_border(css: dict[str, str], prop_names: tuple[str, ...] = ("border", "border-top")) -> bool:
+    """Return True if any listed border property in computed `css` draws a visible border."""
+    if not css:
+        return False
+    b_style_override = (css.get("border-style") or "").strip().lower()
+    b_width_override = (css.get("border-width") or "").strip().lower()
+    b_color_override = (css.get("border-color") or "").strip().lower()
+    disabled_by_longhand = (
+        b_style_override in ("none", "hidden")
+        or b_color_override == "transparent"
+        or (
+            bool(b_width_override)
+            and all(
+                bool(_BORDER_LEN_RE.match(t)) and float(_BORDER_LEN_RE.match(t).group(1)) <= 0.0
+                for t in b_width_override.split()
+            )
+        )
+    )
+    for prop in prop_names:
+        raw = css.get(prop)
+        if raw and _border_val_is_visible(raw):
+            if prop == "border" and disabled_by_longhand:
+                continue
+            side_style = (css.get(f"{prop}-style") or "").strip().lower()
+            side_width = (css.get(f"{prop}-width") or "").strip().lower()
+            if side_style in ("none", "hidden"):
+                continue
+            if side_width:
+                m = _BORDER_LEN_RE.match(side_width)
+                if m and float(m.group(1)) <= 0.0:
+                    continue
+            return True
+    # Also support longhand `border-style: solid; border-width: 1px` without shorthand `border`
+    if "border" in prop_names and not disabled_by_longhand:
+        if any(t in _VISIBLE_BORDER_STYLES for t in b_style_override.split()):
+            return True
+    return False
 
 
 def _parse_declarations(body: str) -> dict[str, str]:
@@ -1002,7 +1076,7 @@ class EpubRichSource:
                 row0_styled_hdr = False
                 if idx == 0 and col_sum >= 2 and not header_rows and len(all_trs) >= 2:
                     all_bordered = all(
-                        bool(sheet.compute(c.node).get("border-bottom"))
+                        _css_has_visible_border(sheet.compute(c.node), ("border-bottom",))
                         or any("tbl" in cl.lower() or "head" in cl.lower() for cl in (c.node.get("class") or []))
                         for c in cells
                     )
@@ -1088,7 +1162,11 @@ class EpubRichSource:
                 if fs_em is not None and 0.1 < fs_em < 0.92:
                     is_small = True
 
-            in_box = bool(ctx.get("in_box") or _CLS_BOX_RE.search(cls_str) or "border" in css or "border-top" in css)
+            in_box = bool(
+                ctx.get("in_box")
+                or _CLS_BOX_RE.search(cls_str)
+                or _css_has_visible_border(css, ("border", "border-top"))
+            )
             is_fn = bool(
                 ctx.get("in_footnote")
                 or _CLS_FOOTNOTE_RE.search(cls_str)
@@ -1370,8 +1448,26 @@ class EpubRichSource:
                     txt = clean_block_text(child)
                     cls_str = " ".join(child.get("class") or [])
                     if not txt and not imgs:
-                        # Empty/nbsp `<p class="spaceBreak">` -> visual break!
-                        if _CLS_BREAK_RE.search(cls_str) or ("\xa0" in child.get_text("", strip=False) and name == "p"):
+                        p_css = sheet.compute(child)
+                        has_rule = (
+                            name == "p"
+                            and (
+                                _css_has_visible_border(p_css, ("border-top", "border-bottom"))
+                                or re.search(r"(?:^|[-_])(?:line|rule|fn[-_]?line)(?:$|[-_0-9])", cls_str, re.I)
+                            )
+                        )
+                        # Empty/nbsp `<p class="spaceBreak">` or footnote divider `<p class="line"/>` -> visual break!
+                        if has_rule:
+                            blocks.append(RichBlock(
+                                kind="break",
+                                node=None,
+                                match_text="",
+                                ids=take_ids(child),
+                                is_visual_only=True,
+                                is_ornament=False,
+                                ornament_text="rule",
+                            ))
+                        elif _CLS_BREAK_RE.search(cls_str) or ("\xa0" in child.get_text("", strip=False) and name == "p"):
                             blocks.append(RichBlock(
                                 kind="break",
                                 node=None,
@@ -1411,7 +1507,7 @@ class EpubRichSource:
                     sub_ctx["in_epigraph"] = True
                 if _CLS_QUOTE_RE.search(cls_str):
                     sub_ctx["in_blockquote"] = True
-                if _CLS_BOX_RE.search(cls_str) or "border" in ccss or "border-top" in ccss:
+                if _CLS_BOX_RE.search(cls_str) or _css_has_visible_border(ccss, ("border", "border-top")):
                     sub_ctx["in_box"] = True
                 if _CLS_VERSE_RE.search(cls_str):
                     sub_ctx["in_verse"] = True

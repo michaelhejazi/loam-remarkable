@@ -39,8 +39,10 @@ from epub_xhtml import (
     RichBlock,
     TableData,
     TocEntry,
+    _CLS_CHAPTER_NUM_RE,
     _CLS_DROPCAP_RE,
     _CLS_SMALLCAPS_RE,
+    _CLS_SUBTITLE_RE,
     _css_len_em,
     _is_external_href,
     _norm_ws,
@@ -49,7 +51,7 @@ from epub_xhtml import (
     split_sentences,
 )
 
-TYPESETTER_VERSION = 4
+TYPESETTER_VERSION = 5
 TYPST_TIMEOUT_S = 300
 _OOM_TEXT_RE = re.compile(r"out of memory|memory allocation of \d+ bytes failed|cannot allocate memory", re.I)
 _SIZE_RE = re.compile(r"^\s*(\d+)\s*([MGK])(?:i?B)?\s*$", re.I)
@@ -374,7 +376,13 @@ def _short_header(text: str, max_len: int = 44) -> str:
     s = re.sub(r"\s+", " ", (text or "").strip())
     if len(s) <= max_len:
         return s
-    return s[: max_len - 1].rstrip() + "…"
+    cut = s[: max_len - 1]
+    if max_len - 1 < len(s) and not s[max_len - 1].isspace() and " " in cut:
+        trimmed = cut.rsplit(" ", 1)[0]
+        if len(trimmed) >= max(8, max_len // 2):
+            cut = trimmed
+    cut = cut.rstrip(" :;,-–—")
+    return (cut or s[: max_len - 1].rstrip()) + "…"
 
 
 def _is_duplicate_chapter_heading(para: dict[str, Any], chapter_title: str) -> bool:
@@ -775,6 +783,211 @@ def _render_inline_children(
     return raw.strip(" ")
 
 
+def _emit_tag_own_anchors(tag: Tag, doc_path: str, anchors: _AnchorRegistry) -> str:
+    tname = (tag.name or "").lower()
+    out = ""
+    for k in ("id", "xml:id", "name"):
+        v = str(tag.get(k) or "").strip()
+        if v and (k != "name" or tname == "a"):
+            out += anchors.emit_anchor_markup(doc_path, v)
+    return out
+
+
+def _render_structured_heading_inner(
+    node: Tag,
+    *,
+    doc_path: str,
+    sheet: CssStylesheet,
+    anchors: _AnchorRegistry,
+    spec: DeviceSpec,
+    main_size_pt: float,
+    h_align: str,
+    is_italic_block: bool = False,
+) -> str | None:
+    """When a heading contains `display: block` child spans (e.g. chapter number + title + subtitle),
+    render each segment on its own clean typographic line inside the heading block.
+
+    Returns Typst markup to place inside the heading's outer `#block[...]`, or `None`
+    when the heading has no `display: block` child segments.
+    """
+    has_block_child = False
+    for ch in node.children:
+        if isinstance(ch, Tag) and (ch.name or "").lower() not in ("script", "style", "img", "svg", "br"):
+            ccss = sheet.compute(ch)
+            if ccss.get("display", "").strip().lower() == "block" and _norm_ws(ch.get_text("", strip=False)):
+                has_block_child = True
+                break
+    if not has_block_child:
+        return None
+
+    # Partition direct children into visual segments: ("inline", [nodes...]) or ("block", Tag)
+    segments: list[tuple[str, Any]] = []
+    inline_buf: list[Any] = []
+    leading_anchors = ""
+
+    def flush_inline() -> None:
+        nonlocal inline_buf, leading_anchors
+        if not inline_buf:
+            return
+        # Check if inline_buf has any visible text
+        vis_txt = "".join(
+            str(x) if isinstance(x, NavigableString) else (x.get_text("", strip=False) if isinstance(x, Tag) else "")
+            for x in inline_buf
+        )
+        if _norm_ws(vis_txt):
+            segments.append(("inline", list(inline_buf)))
+        else:
+            # Harvest referenced anchors from empty/pagebreak inline spans
+            for x in inline_buf:
+                if isinstance(x, Tag):
+                    for aid in _direct_and_nested_ids(x):
+                        leading_anchors += anchors.emit_anchor_markup(doc_path, aid)
+        inline_buf = []
+
+    for ch in node.children:
+        if isinstance(ch, Tag) and (ch.name or "").lower() not in ("script", "style", "img", "svg", "br"):
+            ccss = sheet.compute(ch)
+            if ccss.get("display", "").strip().lower() == "block":
+                if _norm_ws(ch.get_text("", strip=False)):
+                    flush_inline()
+                    segments.append(("block", ch))
+                else:
+                    for aid in _direct_and_nested_ids(ch):
+                        leading_anchors += anchors.emit_anchor_markup(doc_path, aid)
+                continue
+        inline_buf.append(ch)
+    flush_inline()
+
+    if not segments:
+        return None
+
+    # Classify each segment into chapter_number | subtitle | main
+    classified: list[tuple[str, str, str, bool]] = []  # (seg_role, markup, extra_anchors, is_italic)
+    seen_main = False
+    for seg_type, payload in segments:
+        if seg_type == "inline":
+            # Render inline nodes using a synthetic wrapper Tag without mutating the original DOM
+            parts: list[str] = []
+            for sub in payload:
+                if isinstance(sub, NavigableString):
+                    t = _collapse_inline_ws(str(sub))
+                    if t:
+                        parts.append(_typst_escape(t))
+                elif isinstance(sub, Tag):
+                    if sheet.compute(sub).get("display", "").strip().lower() == "none":
+                        for aid in _direct_and_nested_ids(sub):
+                            parts.append(anchors.emit_anchor_markup(doc_path, aid))
+                        continue
+                    parts.append(_emit_tag_own_anchors(sub, doc_path, anchors))
+                    if (sub.name or "").lower() == "br":
+                        parts.append(" \\\n")
+                    else:
+                        sub_txt = _render_inline_children(
+                            sub,
+                            doc_path=doc_path,
+                            sheet=sheet,
+                            anchors=anchors,
+                            state=_InlineState(italic=is_italic_block, bold=True, in_heading=True, preserve_breaks=True),
+                        )
+                        if sub_txt:
+                            # Honor inline tag styling like <i>/<em> inside the inline run
+                            sub_name = (sub.name or "").lower()
+                            sub_css = sheet.compute(sub)
+                            sub_fs = (sub_css.get("font-style") or "").lower()
+                            if (sub_name in ("em", "i", "cite") or "italic" in sub_fs) and not is_italic_block:
+                                sub_txt = f'#text(style: "italic")[{sub_txt}];'
+                            parts.append(sub_txt)
+            rendered_seg = re.sub(r" {2,}", " ", "".join(parts)).strip(" ")
+            if rendered_seg:
+                plain_inline = _norm_ws("".join(
+                    str(x) if isinstance(x, NavigableString) else (x.get_text("", strip=False) if isinstance(x, Tag) else "")
+                    for x in payload
+                ))
+                if (
+                    not seen_main
+                    and len(segments) >= 2
+                    and len(plain_inline) <= 24
+                    and re.match(r"^(?:chapter|part|section|book)\s+(?:[ivxlcdm]+|\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b", plain_inline, re.I)
+                ):
+                    classified.append(("chapter_number", rendered_seg, "", False))
+                else:
+                    classified.append(("main", rendered_seg, "", is_italic_block))
+                    seen_main = True
+        else:
+            tag: Tag = payload
+            cls_str = " ".join(tag.get("class") or [])
+            ccss = sheet.compute(tag)
+            fweight = (ccss.get("font-weight") or "").lower()
+            fstyle = (ccss.get("font-style") or "").lower()
+            fsize = (ccss.get("font-size") or "").lower()
+            fs_em = _css_len_em(fsize) if fsize else None
+            plain_seg = _norm_ws(tag.get_text("", strip=False))
+            seg_is_italic = ("italic" in fstyle or "oblique" in fstyle)
+
+            if _CLS_CHAPTER_NUM_RE.search(cls_str) and len(plain_seg) <= 40:
+                seg_role = "chapter_number"
+                seg_bold = False
+            elif _CLS_SUBTITLE_RE.search(cls_str) or (
+                seen_main and ("normal" in fweight or fweight == "400") and (fs_em is not None and fs_em < 0.92)
+            ):
+                seg_role = "subtitle"
+                seg_bold = False
+            else:
+                seg_role = "main"
+                seg_bold = not ("normal" in fweight or fweight == "400")
+                seen_main = True
+
+            own_anc = _emit_tag_own_anchors(tag, doc_path, anchors)
+            rendered_seg = _render_inline_children(
+                tag,
+                doc_path=doc_path,
+                sheet=sheet,
+                anchors=anchors,
+                state=_InlineState(
+                    italic=(seg_is_italic or (is_italic_block and seg_role == "main")),
+                    bold=seg_bold,
+                    in_heading=True,
+                    preserve_breaks=True,
+                ),
+            )
+            if rendered_seg:
+                classified.append((seg_role, rendered_seg, own_anc, seg_is_italic or (is_italic_block and seg_role == "main")))
+            elif own_anc:
+                leading_anchors += own_anc
+
+    if not classified:
+        return None
+
+    pieces: list[str] = []
+    if leading_anchors:
+        pieces.append(leading_anchors)
+    pieces.append(f"#set align({h_align}); ")
+    for idx_s, (seg_role, seg_markup, seg_anc, seg_it) in enumerate(classified):
+        if seg_role == "chapter_number":
+            below = "2.2mm" if idx_s + 1 < len(classified) else "0pt"
+            pieces.append(
+                f'#block(width: 100%, above: 0pt, below: {below})[{seg_anc}'
+                f'#text(size: {round(spec.font_size_pt * 0.92, 2)}pt, weight: "regular", tracking: 0.14em, fill: luma(85))'
+                f'[#smallcaps(all: true)[{seg_markup}]]]'
+            )
+        elif seg_role == "subtitle":
+            above = "2.0mm" if idx_s > 0 else "0pt"
+            sub_size = round(max(spec.font_size_pt + 0.5, main_size_pt * 0.74), 2)
+            it_attr = ', style: "italic"' if seg_it else ""
+            pieces.append(
+                f'#block(width: 100%, above: {above}, below: 0pt)[{seg_anc}'
+                f'#text(size: {sub_size}pt, weight: "regular", fill: luma(58){it_attr}, hyphenate: false)[{seg_markup}]]'
+            )
+        else:
+            above = "1.6mm" if (idx_s > 0 and classified[idx_s - 1][0] != "chapter_number") else "0pt"
+            it_attr = ', style: "italic"' if seg_it else ""
+            pieces.append(
+                f'#block(width: 100%, above: {above}, below: 0pt)[{seg_anc}'
+                f'#text(size: {main_size_pt}pt, weight: "semibold"{it_attr}, hyphenate: false)[{seg_markup}]]'
+            )
+    return "".join(pieces)
+
+
 def _direct_and_nested_ids(tag: Tag) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
@@ -922,6 +1135,11 @@ def _classify_chapter_role(
         return "contents"
     if _TITLE_PAGE_RE.match(ch_title) and len(cparas) <= 10:
         return "title_page"
+    if len(cparas) <= 3 and (
+        re.search(r"half[-_]?title", posixpath.basename(doc_path), re.I)
+        or any("h1htp" in b.css_classes.lower() or "halftitle" in b.css_classes.lower() for b in non_vis)
+    ):
+        return "halftitle"
     if _DEDICATION_RE.match(ch_title) and len(cparas) <= 6:
         return "dedication"
     if _EPIGRAPH_RE.match(ch_title) and len(cparas) <= 6:
@@ -1577,7 +1795,8 @@ def _build_typst_document_inner(
         dp = cd["doc_path"]
         ch_title = cd["title"]
         is_synthetic_title = bool(re.match(r"^Section\s+\d+$", ch_title))
-        short_ch = "" if is_synthetic_title else _short_header(ch_title, 34)
+        hdr_max = 44 if spec.text_width_mm >= 130 else 36
+        short_ch = "" if is_synthetic_title else _short_header(ch_title, hdr_max)
         aligned: list[_AlignedBlock] = cd["aligned"]
         leftover: list[dict[str, Any]] = cd["leftover"]
         sheet: CssStylesheet = cd["sheet"]
@@ -1625,7 +1844,7 @@ def _build_typst_document_inner(
             lines.append("#pagebreak(weak: true)")
             lines.append(f"#metadata({_typst_str(short_ch)}) <loam_ch>")
             lines.append("#metadata(true) <loam_no_hdr>")
-            if role in ("title_page", "dedication", "epigraph_page", "part"):
+            if role in ("title_page", "halftitle", "dedication", "epigraph_page", "part"):
                 lines.append("#metadata(true) <loam_no_ftr>")
             doc_anc = emit_anchor_and_tmarks(dp, "", force=True)
             for did in cd["doc_ids"]:
@@ -1636,6 +1855,8 @@ def _build_typst_document_inner(
             # Page-role opening drop & optional synthetic chapter heading
             if role == "title_page":
                 lines.append("#v(24mm)")
+            elif role == "halftitle":
+                lines.append("#v(46mm)")
             elif role == "dedication":
                 lines.append("#v(52mm)")
             elif role == "epigraph_page":
@@ -1705,6 +1926,13 @@ def _build_typst_document_inner(
                         f'#align(center)[#text(size: 9.5pt, fill: luma(105), tracking: 0.32em)[{orn}]]{end_m}]'
                     )
                     lines.append("#v(3.5mm)")
+                elif blk.ornament_text == "rule":
+                    lines.append("#v(3.5mm)")
+                    lines.append(
+                        f"#block(width: 100%, breakable: false)[{blk_anc}{start_m}"
+                        f"#line(length: 24%, stroke: 0.45pt + luma(165)){end_m}]"
+                    )
+                    lines.append("#v(1.8mm)")
                 else:
                     lines.append(f"{blk_anc}{start_m}{end_m}#v(5mm)")
                 next_no_indent = True
@@ -1795,29 +2023,63 @@ def _build_typst_document_inner(
                     lines.append(rule_expr)
                     lines.append("#v(4.5mm)")
 
-            # Render inline content for text-bearing blocks
-            preserve_br = (
-                role in ("title_page", "dedication", "epigraph_page", "part", "copyright")
-                or blk.kind in ("heading", "verse", "code", "epigraph", "epigraph_source")
-            )
-            init_state = _InlineState(
-                italic=(blk.is_italic_block or (blk.kind == "epigraph" and not role == "title_page") or role == "dedication"),
-                bold=(blk.is_bold_block or blk.kind == "heading"),
-                smallcaps=blk.is_small_caps_block,
-                in_heading=(blk.kind == "heading"),
-                preserve_breaks=preserve_br,
-            )
-            if blk.node is not None:
-                rendered = _render_inline_children(
+            # Render inline content for text-bearing blocks (structured headings render their own children directly
+            # so any referenced inline anchors are emitted exactly once).
+            struct_heading_inner: str | None = None
+            struct_heading_align = "left"
+            struct_is_opener = False
+            if (
+                role not in ("part", "halftitle", "title_page", "dedication", "epigraph_page", "copyright")
+                and blk.kind == "heading"
+                and blk.node is not None
+                and blk.heading_role != "chapter_number"
+            ):
+                struct_is_opener = not seen_non_heading and is_opener_heading
+                struct_heading_align = "center" if (blk.align == "center" and struct_is_opener) else "left"
+                if blk.heading_level <= 1 or (struct_is_opener and blk.heading_level == 2):
+                    h_main_pt = float(spec.heading_size_pt)
+                elif blk.heading_level == 2:
+                    h_main_pt = round(spec.font_size_pt + 2.5, 2)
+                elif blk.heading_level == 3:
+                    h_main_pt = round(spec.font_size_pt + 1.0, 2)
+                else:
+                    h_main_pt = round(spec.font_size_pt + 0.2, 2)
+                struct_heading_inner = _render_structured_heading_inner(
                     blk.node,
                     doc_path=dp,
                     sheet=sheet,
                     anchors=anchors,
-                    state=init_state,
-                    is_footnote_block=(blk.is_footnote or role == "footnote_group" or is_notes_chapter),
+                    spec=spec,
+                    main_size_pt=h_main_pt,
+                    h_align=struct_heading_align,
+                    is_italic_block=blk.is_italic_block,
                 )
+
+            if struct_heading_inner is not None:
+                rendered = struct_heading_inner
             else:
-                rendered = _typst_escape(blk.match_text)
+                preserve_br = (
+                    role in ("title_page", "halftitle", "dedication", "epigraph_page", "part", "copyright")
+                    or blk.kind in ("heading", "verse", "code", "epigraph", "epigraph_source")
+                )
+                init_state = _InlineState(
+                    italic=(blk.is_italic_block or (blk.kind == "epigraph" and not role == "title_page") or role == "dedication"),
+                    bold=(blk.is_bold_block or blk.kind == "heading"),
+                    smallcaps=blk.is_small_caps_block,
+                    in_heading=(blk.kind == "heading"),
+                    preserve_breaks=preserve_br,
+                )
+                if blk.node is not None:
+                    rendered = _render_inline_children(
+                        blk.node,
+                        doc_path=dp,
+                        sheet=sheet,
+                        anchors=anchors,
+                        state=init_state,
+                        is_footnote_block=(blk.is_footnote or role == "footnote_group" or is_notes_chapter),
+                    )
+                else:
+                    rendered = _typst_escape(blk.match_text)
 
             if not rendered:
                 if blk_anc or start_m or end_m:
@@ -1849,6 +2111,15 @@ def _build_typst_document_inner(
                 prev_kind = blk.kind
                 continue
 
+            if role == "halftitle":
+                lines.append(
+                    f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
+                    f'{blk_anc}{start_m}#align(center)[#text(size: {spec.heading_size_pt + 2.0}pt, weight: "regular", tracking: 0.04em, fill: luma(42), hyphenate: false)[{rendered}]]{end_m}]'
+                )
+                lines.append("#v(4mm)")
+                prev_kind = blk.kind
+                continue
+
             if role == "title_page":
                 cls_low = blk.css_classes.lower()
                 if "titlepagetitle" in cls_low or (idx_ab == 0 and blk.kind == "heading"):
@@ -1857,28 +2128,36 @@ def _build_typst_document_inner(
                         f'{blk_anc}{start_m}#align(center)[#text(size: {spec.heading_size_pt + 5.0}pt, weight: "semibold", hyphenate: false)[{rendered}]]{end_m}]'
                     )
                     lines.append("#v(4mm)")
+                    prev_kind = blk.kind
                 elif "subtitle" in cls_low:
                     lines.append(
                         f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {spec.font_size_pt + 0.5}pt, tracking: 0.06em, fill: luma(60))[{rendered}]]{end_m}]'
                     )
                     lines.append("#v(12mm)")
+                    prev_kind = blk.kind
                 elif "author" in cls_low:
-                    lines.append("#v(4mm)")
-                    lines.append("#align(center)[#line(length: 20mm, stroke: 0.6pt + luma(155))]")
-                    lines.append("#v(5mm)")
+                    if prev_kind != "title_author":
+                        lines.append("#v(4mm)")
+                        lines.append("#align(center)[#line(length: 20mm, stroke: 0.6pt + luma(155))]")
+                        lines.append("#v(5mm)")
+                    else:
+                        lines.append("#v(1.8mm)")
                     lines.append(
                         f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {spec.font_size_pt + 2.5}pt, weight: "regular", fill: luma(34))[{rendered}]]{end_m}]'
                     )
-                    lines.append("#v(1fr)")
+                    nxt_ab = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
+                    if not (nxt_ab and "author" in nxt_ab.css_classes.lower()):
+                        lines.append("#v(1fr)")
+                    prev_kind = "title_author"
                 else:
                     lines.append(
                         f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {round(spec.font_size_pt * 0.86, 2)}pt, fill: luma(68))[{rendered}]]{end_m}]'
                     )
                     lines.append("#v(2mm)")
-                prev_kind = blk.kind
+                    prev_kind = blk.kind
                 continue
 
             if role == "dedication":
@@ -1920,7 +2199,16 @@ def _build_typst_document_inner(
                 h_align = "center" if (blk.align == "center" and is_opener) else "left"
                 if is_opener and h_align == "center":
                     opener_centered = True
-                if blk.heading_role == "chapter_number":
+
+                if struct_heading_inner is not None:
+                    if not is_opener:
+                        lines.append("#v(6mm)")
+                    lines.append(
+                        f"#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); "
+                        f"{blk_anc}{start_m}{struct_heading_inner}{end_m}]"
+                    )
+                    lines.append("#v(2.5mm)")
+                elif blk.heading_role == "chapter_number":
                     if not is_opener:
                         lines.append("#v(5mm)")
                     lines.append(
@@ -1951,9 +2239,10 @@ def _build_typst_document_inner(
                         if _is_all_upper_alpha(blk.match_text) and len(blk.match_text) <= 80
                         else rendered
                     )
+                    h3_style = ', style: "italic"' if blk.is_italic_block else ""
                     lines.append(
                         f'#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
-                        f'{blk_anc}{start_m}#text(size: {round(spec.font_size_pt + 1.0, 2)}pt, weight: "semibold", hyphenate: false)[{h_inner}]{end_m}]'
+                        f'{blk_anc}{start_m}#text(size: {round(spec.font_size_pt + 1.0, 2)}pt, weight: "semibold"{h3_style}, hyphenate: false)[{h_inner}]{end_m}]'
                     )
                     lines.append("#v(1.8mm)")
                 else:
@@ -2011,9 +2300,14 @@ def _build_typst_document_inner(
                     if blk.in_box
                     else ""
                 )
+                q_indent = (
+                    "first-line-indent: 0pt, hanging-indent: 1.4em"
+                    if blk.hanging_indent
+                    else f'first-line-indent: {"0pt" if (blk.no_indent or prev_kind != "blockquote") else "1.1em"}'
+                )
                 lines.append(
                     f'#block(width: 100%, inset: (left: 7.5mm, right: 5.5mm, y: 1.0mm){box_extra})['
-                    f'#set par(first-line-indent: {"0pt" if (blk.no_indent or prev_kind != "blockquote") else "1.1em"}); '
+                    f'#set par({q_indent}); '
                     f'#set text({q_style}); '
                     f'{blk_anc}{start_m}{rendered}{end_m}]'
                 )

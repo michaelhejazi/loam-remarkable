@@ -2617,6 +2617,151 @@ class RemarkablePluginTests(unittest.TestCase):
         finally:
             mock_cloud.stop()
 
+    def test_epub_css_border_reset_and_typesetter_layout_fixes(self) -> None:
+        """CSS resets (`border: 0`, `none`, `currentColor none 0`, etc.) must not flag prose as callout boxes;
+        `display: block` heading spans must stack cleanly; co-authors on title page must not split with 1fr/extra rule."""
+        import zipfile
+        from config import spec_for_model
+        from epub_xhtml import EpubRichSource, _border_val_is_visible, _css_has_visible_border, build_epub_anchor_map
+        from typesetter import _short_header, generate_typst_source
+
+        # Unit-level CSS border visibility checks
+        for non_vis in (
+            "",
+            "0",
+            "0px",
+            "0em solid #000",
+            "none",
+            "hidden",
+            "medium",
+            "currentColor none 0",
+            "currentColor none medium",
+            "currentColor solid 0",
+            "1px solid transparent",
+        ):
+            self.assertFalse(_border_val_is_visible(non_vis), f"Expected non-visible border for {non_vis!r}")
+
+        for vis in (
+            "1px solid #000",
+            "thin solid",
+            "2px dashed black",
+            "3px double #505050",
+            "solid 1px",
+            "currentColor solid 1px",
+            "dotted 0.01em",
+        ):
+            self.assertTrue(_border_val_is_visible(vis), f"Expected visible border for {vis!r}")
+
+        self.assertFalse(_css_has_visible_border({"border": "0", "border-top": "none"}))
+        self.assertFalse(_css_has_visible_border({"border": "1px solid #000", "border-style": "none"}))
+        self.assertFalse(_css_has_visible_border({"border": "1px solid #000", "border-width": "0px"}))
+        self.assertTrue(_css_has_visible_border({"border-style": "solid", "border-width": "1px"}))
+        self.assertTrue(_css_has_visible_border({"border": "0", "border-top": "1px solid #999"}))
+
+        # Word-boundary running header truncation
+        hdr = _short_header("Chapter 1: How We Should Decide: Rational Choice Theory", 36)
+        self.assertTrue(hdr.endswith("…"))
+        self.assertFalse(hdr.endswith(":…"))
+        self.assertNotIn("Ratio…", hdr)
+
+        # Build a miniature EPUB exercising reset CSS, real callout box, co-authors, halftitle,
+        # display:block chapter heading spans, hanging-indent blockquote, and footnote divider + fnnote.
+        with tempfile.TemporaryDirectory() as td_str:
+            epub_path = Path(td_str) / "reset_test.epub"
+            css_text = """
+        html, body, section, p, h1, blockquote, div { margin: 0; padding: 0; border: 0; }
+        .reset-shorthand { border: currentColor none 0; border-top: currentColor solid 0; }
+        .real-callout { border: 1px solid #999; padding: 0.5em; }
+        .h1ch { font-weight: bold; text-align: center; }
+        .chnum { display: block; font-weight: normal; font-size: 0.8em; }
+        .chtitle { display: block; }
+        .chsubtit { display: block; font-weight: normal; font-size: 0.75em; }
+        .h1htp { text-align: center; }
+        .author { text-align: center; }
+        .block-hang { margin-left: 1.5em; text-indent: -1.5em; }
+        .line { border-bottom: solid #000 0.1em; width: 30%; }
+        .fnnote { font-size: 0.9em; }
+        """
+            opf = """<?xml version="1.0" encoding="utf-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>Test Book</dc:title>
+            <dc:creator>Author One</dc:creator>
+            <dc:creator>Author Two</dc:creator>
+            <dc:language>en</dc:language>
+          </metadata>
+          <manifest>
+            <item id="css" href="style.css" media-type="text/css"/>
+            <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+            <item id="ht" href="halftitle01.xhtml" media-type="application/xhtml+xml"/>
+            <item id="tp" href="title.xhtml" media-type="application/xhtml+xml"/>
+            <item id="ch1" href="ch01.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine>
+            <itemref idref="ht"/>
+            <itemref idref="tp"/>
+            <itemref idref="ch1"/>
+          </spine>
+        </package>"""
+            nav = """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+        <nav epub:type="toc"><ol>
+          <li><a href="title.xhtml">Title Page</a></li>
+          <li><a href="ch01.xhtml">Chapter 1: How We Should Decide: Rational Choice Theory</a></li>
+        </ol></nav></body></html>"""
+            ht = """<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head>
+        <body><h1 class="h1htp">Test Book</h1></body></html>"""
+            tp = """<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head>
+        <body>
+          <h1 class="h1tp">Test Book</h1>
+          <p class="subtitle">A Subtitle</p>
+          <p class="author">Author One</p>
+          <p class="author">Author Two</p>
+        </body></html>"""
+            ch1 = """<html xmlns="http://www.w3.org/1999/xhtml"><head><link rel="stylesheet" href="style.css"/></head>
+        <body><section>
+          <h1 class="h1ch" id="ch01"><span class="chnum">Chapter 1</span> <span class="chtitle">How We <i>Should</i> Decide</span> <span class="chsubtit">Rational Choice Theory</span></h1>
+          <p class="indent">Ordinary prose paragraph under CSS reset.</p>
+          <p class="reset-shorthand">Another prose paragraph with zero shorthand border.</p>
+          <div class="real-callout"><p>Genuine callout box paragraph.</p></div>
+          <blockquote><p class="block-hang">Gamble A. Win ten dollars.</p></blockquote>
+          <p class="line"></p>
+          <p class="fnnote">1. Sample footnote text.</p>
+        </section></body></html>"""
+
+            with zipfile.ZipFile(epub_path, "w") as zf:
+                zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                zf.writestr("OEBPS/content.opf", opf)
+                zf.writestr("OEBPS/style.css", css_text)
+                zf.writestr("OEBPS/nav.xhtml", nav)
+                zf.writestr("OEBPS/halftitle01.xhtml", ht)
+                zf.writestr("OEBPS/title.xhtml", tp)
+                zf.writestr("OEBPS/ch01.xhtml", ch1)
+
+            with EpubRichSource(epub_path) as src:
+                blks, _, _ = src.extract_chapter_blocks("OEBPS/ch01.xhtml")
+                by_txt = {b.match_text: b for b in blks if b.match_text}
+                self.assertFalse(by_txt["Ordinary prose paragraph under CSS reset."].in_box)
+                self.assertFalse(by_txt["Another prose paragraph with zero shorthand border."].in_box)
+                self.assertTrue(by_txt["Genuine callout box paragraph."].in_box)
+                self.assertTrue(by_txt["1. Sample footnote text."].is_footnote)
+                self.assertTrue(any(b.kind == "break" and b.ornament_text == "rule" for b in blks))
+
+            bmap = build_epub_anchor_map(epub_path)
+            typ = generate_typst_source(bmap, spec_for_model("paper_pro"), title="Test Book", epub_path=epub_path)
+            # Co-authors: Author One and Author Two share one divider rule and only one #v(1fr) after Author Two
+            idx_a1 = typ.index("Author One")
+            idx_a2 = typ.index("Author Two")
+            between_authors = typ[idx_a1:idx_a2]
+            self.assertNotIn("#v(1fr)", between_authors)
+            self.assertNotIn("#line(", between_authors)
+            # Structured heading: Chapter 1 in smallcaps, How We Should Decide with italic Should, Rational Choice Theory subtitle
+            self.assertIn("#smallcaps(all: true)[Chapter 1]", typ)
+            self.assertIn('#text(style: "italic")[Should]', typ)
+            self.assertIn("Rational Choice Theory", typ)
+            # Blockquote hanging indent + footnote divider rule
+            self.assertIn("hanging-indent: 1.4em", typ)
+            self.assertIn("length: 24%", typ)
+
 
 if __name__ == "__main__":
     unittest.main()
