@@ -22,7 +22,9 @@ import pymupdf
 from cloud_client import AuthExpiredError, CloudError, DocRecord, NotPairedError, RemarkableCloudClient
 from config import (
     Config,
+    DEVICE_SPECS,
     INTERVAL_SECONDS,
+    clean_device_list,
     normalize_vault_folder,
     resolve_vault_or_local_file,
     resolve_vault_output_path,
@@ -30,6 +32,7 @@ from config import (
 )
 from content_schema import read_last_opened, resolve_pages
 from epub_xhtml import build_epub_anchor_map
+from join_lines import join_highlight_lines
 from rm_parser import (
     PageExtent,
     ParsedRmPage,
@@ -233,6 +236,63 @@ def _candidate_para_ids_for_page(page_map: dict[str, Any] | None, pdf_page: int)
             if pid and pid not in out:
                 out.append(str(pid))
     return out
+
+
+def _highlight_box(hl: Any) -> dict[str, float]:
+    """Where a highlight piece starts on its page, in page pixels."""
+    if not hl.rects:
+        return {"x": 0.0, "y": 0.0, "h": 0.0}
+    x, y, _w, h = min(hl.rects, key=lambda r: (r[1], r[0]))
+    return {"x": x, "y": y, "h": h}
+
+
+def _join_highlight_annotations(
+    annotations: list[dict[str, Any]],
+    page_map: dict[str, Any] | None,
+    anchor_map: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """One annotation per highlight, not one per printed line.
+
+    A joined highlight keeps its first line's `external_id` and lists the
+    others in `joined_ids`, so a consumer that kept the lines can replace them.
+    """
+    boxes = {id(a): a.pop("_box", None) for a in annotations}
+    if not page_map or not anchor_map:
+        return annotations
+    pages: dict[int, list[dict[str, Any]]] = {}
+    candidates: dict[int, list[str]] = {}
+    for a in annotations:
+        if a.get("kind") == "highlight":
+            page = int(a["page"])
+            pages.setdefault(page, []).append(
+                {"text": a["raw_text"], "color": a["highlight_color"], **boxes[id(a)], "ann": a}
+            )
+            candidates[page] = a["candidate_para_ids"]
+    paragraphs = {str(p["id"]): p for p in (anchor_map.get("paragraphs") or []) if p.get("id")}
+
+    joined: dict[int, dict[str, Any]] = {}
+    absorbed: set[int] = set()
+    for g in join_highlight_lines(sorted(pages.items()), paragraphs, candidates):
+        if g["text"] is None:
+            continue
+        parts = [p["ann"] for p in g["pieces"]]
+        first = parts[0]
+        merged = {
+            **first,
+            "para_id": g["para_id"],
+            "text": g["text"],
+            "raw_text": g["text"],
+            "page_tags": list(dict.fromkeys(t for p in parts for t in p["page_tags"])),
+            "joined_ids": [p["external_id"] for p in parts[1:]],
+        }
+        here = {"pages": {str(first["page"]): [{"para_id": g["para_id"]}]}}
+        anc = match_highlight_to_anchor(here, anchor_map, g["text"], int(first["page"]))
+        if anc:
+            merged["sent_id"] = anc["sent_id"]
+            merged["scope"] = int(anc.get("scope") or 1)
+        joined[id(first)] = merged
+        absorbed.update(id(p) for p in parts[1:])
+    return [joined.get(id(a), a) for a in annotations if id(a) not in absorbed]
 
 
 def _plain_engine_error(exc: Exception, detail: str) -> tuple[str, str]:
@@ -554,20 +614,170 @@ class SyncEngine:
             rec["revision"] = rev
         return rev
 
-    def _find_managed_unlocked(self, consumer: str, external_id: str) -> tuple[str | None, dict[str, Any] | None]:
-        managed = self._state.setdefault("managed_docs", {})
+    def _rec_device(self, rec: dict[str, Any]) -> str:
+        return str(rec.get("device_model") or self.effective_device_model())
+
+    def _copies_unlocked(self, consumer: str, external_id: str) -> list[tuple[str, dict[str, Any]]]:
+        """Every tablet's copy of one document. The first copy keeps the plain
+        `consumer:id` key (or a legacy bare id); others are keyed `consumer:id@device`."""
         c = _clean_consumer(consumer)
-        namespaced = f"{c}:{external_id}"
-        if namespaced in managed:
-            return namespaced, managed[namespaced]
-        # Legacy migrated record keyed by bare external_id (or matching consumer + external_id)
-        bare = managed.get(external_id)
-        if isinstance(bare, dict) and bare.get("consumer") in ("", c):
-            return external_id, bare
-        for mk, mv in managed.items():
-            if isinstance(mv, dict) and mv.get("external_id") == external_id and mv.get("consumer") in ("", c):
+        out = [
+            (mk, mv)
+            for mk, mv in self._state.setdefault("managed_docs", {}).items()
+            if isinstance(mv, dict)
+            and mv.get("consumer") in ("", c)
+            and str(mv.get("external_id") or mk) == external_id
+        ]
+        plain = (f"{c}:{external_id}", external_id)
+        out.sort(key=lambda kv: (plain.index(kv[0]) if kv[0] in plain else len(plain), kv[0]))
+        return out
+
+    def _find_managed_unlocked(
+        self, consumer: str, external_id: str, device: str | None = None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        copies = self._copies_unlocked(consumer, external_id)
+        if device:
+            copies = [kv for kv in copies if self._rec_device(kv[1]) == device]
+        for mk, mv in copies:
+            if mv.get("on_device") and not mv.get("removed_on_device"):
                 return mk, mv
-        return None, None
+        return copies[0] if copies else (None, None)
+
+    def _key_for_send_unlocked(self, consumer: str, external_id: str, device: str) -> tuple[str, dict[str, Any] | None]:
+        """The record a send to `device` writes to: that tablet's own, or a fresh key beside the others."""
+        key, rec = self._find_managed_unlocked(consumer, external_id, device)
+        if key:
+            return key, rec
+        base = f"{_clean_consumer(consumer)}:{external_id}"
+        return (f"{base}@{device}" if self._copies_unlocked(consumer, external_id) else base), None
+
+    # -------- One folder per tablet --------
+
+    def effective_devices(self) -> list[str]:
+        """The owner's tablets. With none chosen, the single model reported or set before."""
+        vals = self.config.settings_values()
+        chosen = clean_device_list(vals.get("devices", ""))
+        if chosen:
+            return chosen
+        detected = self.cloud.auth_summary().get("detected_model")
+        return [spec_for_model(vals.get("device_model", "auto"), detected).id]
+
+    def device_choices(self) -> list[dict[str, Any]]:
+        out = []
+        for model in self.effective_devices():
+            spec = spec_for_model(model)
+            out.append({
+                "id": model,
+                "name": spec.name,
+                "short_name": spec.folder_name,
+                "text_size": self.config.text_size_for(model),
+            })
+        return out
+
+    def resolve_device(self, device: str | None) -> str:
+        if not device:
+            return self.effective_device_model()
+        if device not in DEVICE_SPECS:
+            raise ValueError(f"Unknown tablet: {device}. Use one of {', '.join(DEVICE_SPECS)}.")
+        return device
+
+    def _uses_device_folders(self) -> bool:
+        """True with two or more tablets, and from then on, so books never shuffle back."""
+        return bool(self._state.get("device_folders")) or len(self.effective_devices()) > 1
+
+    def _device_folder(self, folder: str, device: str) -> str:
+        """`Loam/Finished` for the Move is `Loam/Move/Finished`."""
+        norm = _norm_folder_path(folder)
+        if not norm or not self._uses_device_folders():
+            return norm
+        first, _, rest = norm.partition("/")
+        own = spec_for_model(device).folder_name
+        return "/".join(x for x in (first, own, rest) if x)
+
+    def _folder_fields(self, folder: str, finished_folder: str, device: str) -> dict[str, str]:
+        if self._uses_device_folders():
+            self._state["device_folders"] = True
+        return {
+            "base_folder": _norm_folder_path(folder),
+            "base_finished_folder": _norm_folder_path(finished_folder),
+            "folder": self._device_folder(folder, device),
+            "finished_folder": self._device_folder(finished_folder, device),
+        }
+
+    def _arrange_device_folders(self) -> list[str]:
+        """Once there is more than one tablet, put each tracked copy in its tablet's folder.
+        A document the owner has filed somewhere else stays where they put it."""
+        if not self._uses_device_folders():
+            return []
+        moved: list[str] = []
+        for mk, rec in list((self._state.get("managed_docs") or {}).items()):
+            if not isinstance(rec, dict) or mk in self._active_ops:
+                continue
+            device = self._rec_device(rec)
+            base = str(rec.get("base_folder") or rec.get("folder") or "")
+            base_fin = str(rec.get("base_finished_folder") or rec.get("finished_folder") or "")
+            fields = self._folder_fields(base, base_fin, device)
+            if all(rec.get(k) == v for k, v in fields.items()):
+                continue
+            try:
+                doc = self.cloud.cached_tree.docs.get(str(rec.get("doc_id") or ""))
+                if doc is not None and not doc.is_deleted and doc.parent:
+                    here = _norm_folder_path(self.cloud.doc_path(doc.parent)).lower()
+                    target = {
+                        fields["base_folder"].lower(): fields["folder"],
+                        fields["base_finished_folder"].lower(): fields["finished_folder"],
+                    }.get(here)
+                    if target and target.lower() != here:
+                        if moved:
+                            time.sleep(1.5)  # reMarkable's cloud refuses a burst of changes
+                        with self._doc_lock(mk):
+                            dest = self.cloud.ensure_folder_path(target)
+                            self.mark_agent_created(dest.doc_id)
+                            was = doc.hash
+                            self.cloud.move_or_rename(doc.doc_id, new_parent_id=dest.doc_id)
+                            if rec.get("last_doc_hash") == was:
+                                rec["last_doc_hash"] = self.cloud.cached_tree.docs[doc.doc_id].hash
+                        moved.append(str(rec.get("title") or mk))
+            except (NotPairedError, AuthExpiredError):
+                raise
+            except Exception as exc:
+                # Left as it was; the next check tries again
+                print(f"[remarkable] could not file {mk}: {self.cloud.redact(str(exc))[:300]}", file=sys.stderr, flush=True)
+                if getattr(exc, "status", None) == 429:
+                    break
+                continue
+            with self._lock:
+                rec.update(fields)
+                rec["device_model"] = device
+                self._bump_rev_unlocked(rec)
+                self._save_state()
+        return moved
+
+    def _share_places(self, before: dict[str, Any]) -> None:
+        """Turning a page on one tablet moves the same book on the others.
+        If two were read since the last check, each keeps its own page."""
+        groups: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
+        for mk, rec in (self._state.get("managed_docs") or {}).items():
+            if isinstance(rec, dict) and rec.get("on_device") and not rec.get("removed_on_device"):
+                groups.setdefault((str(rec.get("consumer") or ""), str(rec.get("external_id") or mk)), []).append((mk, rec))
+        for (consumer, eid), copies in groups.items():
+            if len(copies) < 2:
+                continue
+            turned = [r for mk, r in copies if r.get("place") and r.get("place") != before.get(mk)]
+            if len(turned) != 1:
+                continue
+            src = turned[0]
+            for mk, rec in copies:
+                if rec is src or mk in self._active_ops:
+                    continue
+                try:
+                    self._push_place_to_copy(
+                        mk, consumer, eid, para_id=src["place"].get("para_id"), updated_at=src["place"].get("at"), force=True
+                    )
+                except (NotPairedError, AuthExpiredError):
+                    raise
+                except Exception as exc:
+                    print(f"[remarkable] place for {mk} not shared: {self.cloud.redact(str(exc))[:300]}", file=sys.stderr, flush=True)
 
     def _public_managed_doc(self, rec: dict[str, Any], *, include_annotations: bool = True) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -579,7 +789,8 @@ class SyncEngine:
             "format": rec.get("format") or "epub",
             "folder": rec.get("folder") or "Loam",
             "finished_folder": rec.get("finished_folder") or "",
-            "device_model": rec.get("device_model") or self.effective_device_model(),
+            "device_model": self._rec_device(rec),
+            "device_name": spec_for_model(self._rec_device(rec)).folder_name,
             "on_device": bool(rec.get("on_device")),
             "in_finished": bool(rec.get("in_finished")),
             "marked_finished": bool(rec.get("marked_finished")),
@@ -732,9 +943,10 @@ class SyncEngine:
         external_id: str,
         *,
         include_annotations: bool = True,
+        device: str | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
-            _mk, rec = self._find_managed_unlocked(consumer, external_id)
+            _mk, rec = self._find_managed_unlocked(consumer, external_id, device)
             if not rec:
                 return None
             return self._public_managed_doc(rec, include_annotations=include_annotations)
@@ -742,11 +954,7 @@ class SyncEngine:
     # -------- Status & settings helpers --------
 
     def effective_device_model(self) -> str:
-        vals = self.config.settings_values()
-        choice = vals.get("device_model", "auto")
-        auth = self.cloud.auth_summary()
-        detected = auth.get("detected_model")
-        return spec_for_model(choice, detected).id
+        return self.effective_devices()[0]
 
     def effective_place_fallback(self) -> bool:
         vals = self.config.settings_values()
@@ -788,6 +996,7 @@ class SyncEngine:
                 "syncing": self._syncing,
                 "fallback_place_mode": self.effective_place_fallback(),
                 "device_model": eff_model,
+                "devices": self.device_choices(),
                 "detected_model": auth.get("detected_model"),
                 "device_spec": spec.to_dict(),
                 "revision": int(st.get("revision") or 1),
@@ -817,6 +1026,7 @@ class SyncEngine:
             "device_model_setting": vals["device_model"],
             "detected_model": auth.get("detected_model"),
             "effective_model": eff_model,
+            "devices": self.device_choices(),
             "device_spec": spec.to_dict(),
             "settings": vals,
             "folders": self.config.folder_info(),
@@ -1049,6 +1259,7 @@ class SyncEngine:
             out_map_path=out_map,
             epub_path=src_path,
             typst_bin=self.config.typst_bin,
+            text_size=self.config.text_size_for(device_model),
         )
         anchor_path = self._write_anchor_cache(cache_stem, eff_map)
         return out_pdf, "pdf", pm, out_map, anchor_path, None
@@ -1096,6 +1307,7 @@ class SyncEngine:
                     out_map_path=out_map,
                     epub_path=src,
                     typst_bin=self.config.typst_bin,
+                    text_size=self.config.text_size_for(model),
                 )
                 pdf_bytes = out_pdf.stat().st_size if out_pdf.is_file() else 0
 
@@ -1178,6 +1390,8 @@ class SyncEngine:
         tags: list[str] | None = None,
         anchor_map: dict[str, Any] | None = None,
         callback_url: str | None = None,
+        device: str | None = None,
+        place: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Prepare (typeset EPUB or map PDF) and upload a tracked document for a peer plugin."""
         if not self.cloud.is_paired():
@@ -1189,13 +1403,12 @@ class SyncEngine:
         if callback_url:
             self.register_consumer(c, callback_url=callback_url)
 
-        norm_folder = _norm_folder_path(folder)
-        norm_fin = _norm_folder_path(finished_folder)
-        model = self.effective_device_model()
+        model = self.resolve_device(device)
 
         with self._lock:
-            existing_key, existing_rec = self._find_managed_unlocked(c, eid)
-            key = existing_key or f"{c}:{eid}"
+            key, existing_rec = self._key_for_send_unlocked(c, eid, model)
+            folders = self._folder_fields(folder, finished_folder, model)
+            norm_folder = folders["folder"]
             managed = self._state.setdefault("managed_docs", {})
             now = _utc_now()
             rec = dict(existing_rec or {})
@@ -1204,8 +1417,7 @@ class SyncEngine:
                 "consumer": c,
                 "external_id": eid,
                 "title": (title or rec.get("title") or eid).strip(),
-                "folder": norm_folder,
-                "finished_folder": norm_fin,
+                **folders,
                 "device_model": model,
                 "state": "preparing",
                 "state_updated_at": now,
@@ -1233,7 +1445,7 @@ class SyncEngine:
                 self._active_ops[key] = "preparing"
             try:
                 src = resolve_vault_or_local_file(file_path, self.config.vault_root)
-                cache_stem = _safe_key(eid if existing_key == eid else f"{c}_{eid}")
+                cache_stem = _safe_key(eid if key == eid else f"{c}_{eid}")
                 artifact_path, upload_fmt, page_map, map_path, anchor_path, warning = self._prepare_upload_artifact(
                     src,
                     cache_stem=cache_stem,
@@ -1294,8 +1506,7 @@ class SyncEngine:
                         "filename": src.name,
                         "format": (fmt or src.suffix.lstrip(".")).lower(),
                         "upload_format": upload_fmt,
-                        "folder": norm_folder,
-                        "finished_folder": norm_fin,
+                        **folders,
                         "device_model": model,
                         "uploaded_at": now,
                         "last_synced_at": now,
@@ -1322,7 +1533,10 @@ class SyncEngine:
                     self._clear_doc_failure_unlocked(key)
                     self._bump_rev_unlocked(cur)
                     self._save_state()
-                    pub = self._public_managed_doc(cur, include_annotations=False)
+
+                start_para = self._newest_known_place(c, eid, key, place)
+                with self._lock:
+                    pub = self._public_managed_doc(self._state["managed_docs"][key], include_annotations=False)
 
                 self.notify_consumers("document_updated", consumer=c, external_id=eid, state="synced")
                 out = {
@@ -1335,7 +1549,7 @@ class SyncEngine:
                 }
                 if warning:
                     out["warning"] = warning
-                return out
+                sent = out
             except (NotPairedError, AuthExpiredError):
                 raise
             except Exception as exc:
@@ -1344,6 +1558,43 @@ class SyncEngine:
             finally:
                 with self._lock:
                     self._active_ops.pop(key, None)
+
+        # The book is on its way; opening at the right page is a nicety that never fails the send
+        if start_para:
+            try:
+                self._push_place_to_copy(key, c, eid, para_id=start_para, updated_at=_utc_now(), force=True)
+                with self._lock:
+                    sent["document"] = self._public_managed_doc(self._state["managed_docs"][key], include_annotations=False)
+                self.notify_consumers("document_updated", consumer=c, external_id=eid, state="synced")
+            except Exception as exc:
+                print(f"[remarkable] {key} sent, but not opened at its page: {self.cloud.redact(str(exc))[:300]}", file=sys.stderr, flush=True)
+        return sent
+
+    def _newest_known_place(
+        self, consumer: str, external_id: str, key: str, given: dict[str, Any] | None
+    ) -> str | None:
+        """Paragraph to open a fresh copy at: the caller's place or another tablet's, whichever is newer."""
+        found: list[tuple[str, str]] = []
+        if isinstance(given, dict) and given.get("para_id"):
+            found.append((str(given.get("updated_at") or ""), str(given["para_id"])))
+        with self._lock:
+            siblings = [
+                dict(r) for mk, r in self._copies_unlocked(consumer, external_id)
+                if mk != key and r.get("on_device") and not r.get("removed_on_device")
+            ]
+        for rec in siblings:
+            if rec.get("place"):
+                found.append((str(rec["place"].get("at") or ""), str(rec["place"].get("para_id") or "")))
+                continue
+            page = self._effective_tablet_page(rec)
+            page_map = self._load_json_file(rec.get("page_map_path"))
+            if page and page > 1 and page_map:
+                first = first_paragraph_on_page(page_map, page)
+                at = max(str(rec.get("last_pushed_at") or ""), str(rec.get("last_rm_place_ts") or ""))
+                if first:
+                    found.append((at, str(first["para_id"])))
+        found = [f for f in found if f[1]]
+        return max(found)[1] if found else None
 
     def start_send_managed_doc(
         self,
@@ -1361,6 +1612,8 @@ class SyncEngine:
         tags: list[str] | None = None,
         anchor_map: dict[str, Any] | None = None,
         callback_url: str | None = None,
+        device: str | None = None,
+        place: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Queue asynchronous prepare + send (or retry sync if the document is already on device)."""
         if not self.cloud.is_paired():
@@ -1377,9 +1630,9 @@ class SyncEngine:
         if callback_url:
             self.register_consumer(c, callback_url=callback_url)
 
+        model = self.resolve_device(device)
         with self._lock:
-            existing_key, existing_rec = self._find_managed_unlocked(c, eid)
-            key = existing_key or f"{c}:{eid}"
+            key, existing_rec = self._key_for_send_unlocked(c, eid, model)
             active = self._active_ops.get(key)
             if active:
                 return {"ok": True, "external_id": eid, "state": active, "already_in_progress": True}
@@ -1393,8 +1646,7 @@ class SyncEngine:
                 "consumer": c,
                 "external_id": eid,
                 "title": (title or rec.get("title") or src.stem or eid).strip(),
-                "folder": _norm_folder_path(folder),
-                "finished_folder": _norm_folder_path(finished_folder),
+                "device_model": model,
                 "state": "preparing",
                 "state_updated_at": _utc_now(),
                 "error": None,
@@ -1411,7 +1663,7 @@ class SyncEngine:
             self._save_state()
 
         if anchor_map is not None:
-            cache_stem = _safe_key(eid if existing_key == eid else f"{c}_{eid}")
+            cache_stem = _safe_key(eid if key == eid else f"{c}_{eid}")
             ap = self._write_anchor_cache(cache_stem, anchor_map)
             with self._lock:
                 self._state["managed_docs"][key]["anchor_cache_path"] = str(ap)
@@ -1432,8 +1684,7 @@ class SyncEngine:
                             self._active_ops.pop(key, None)
                         self.run_sync(force=True, only_managed_key=key)
                         if not has_err:
-                            fin_prefix = self._finished_prefix(cur_rec or {})
-                            in_fin = bool(fin_prefix and self.cloud.doc_path(doc.doc_id).lower().startswith(fin_prefix))
+                            in_fin = self._is_in_finished(cur_rec or {}, self.cloud.doc_path(doc.doc_id))
                             now = _utc_now()
                             with self._lock:
                                 cur = self._state["managed_docs"].get(key)
@@ -1472,6 +1723,8 @@ class SyncEngine:
                     typeset=typeset,
                     tags=tags,
                     anchor_map=anchor_map,
+                    device=model,
+                    place=place,
                 )
             except (NotPairedError, AuthExpiredError) as exc:
                 self._record_doc_failure(key, c, eid, stage="send", exc=exc)
@@ -1498,16 +1751,16 @@ class SyncEngine:
     def update_managed_doc_anchors(self, consumer: str, external_id: str, anchor_map: dict[str, Any]) -> dict[str, Any]:
         c = _clean_consumer(consumer)
         with self._lock:
-            key, rec = self._find_managed_unlocked(c, external_id)
-            if not key or not rec:
+            copies = self._copies_unlocked(c, external_id)
+            if not copies:
                 raise CloudError(f"Tracked document not found: {external_id}", status=404)
-            if rec.get("consumer") == "":
-                rec["consumer"] = c
+        for key, rec in copies:
             cache_stem = _safe_key(external_id if key == external_id else f"{c}_{external_id}")
-        ap = self._write_anchor_cache(cache_stem, anchor_map)
+            ap = self._write_anchor_cache(cache_stem, anchor_map)
+            with self._lock:
+                rec["consumer"] = c
+                rec["anchor_cache_path"] = str(ap)
         with self._lock:
-            rec = self._state["managed_docs"][key]
-            rec["anchor_cache_path"] = str(ap)
             self._save_state()
         return {"ok": True, "external_id": external_id, "paragraphs": len(anchor_map.get("paragraphs") or [])}
 
@@ -1520,15 +1773,63 @@ class SyncEngine:
         page: int | None = None,
         updated_at: str | None = None,
         force: bool = False,
+        device: str | None = None,
     ) -> dict[str, Any]:
-        """Push a caller's reading place to the tablet's `cPages.lastOpened` (or record `fallback_page`)."""
+        """Push a caller's reading place to the tablet's `cPages.lastOpened` (or record `fallback_page`).
+
+        Without `device`, a paragraph goes to every tablet holding the document; a bare
+        page number only means something on one copy, so it goes to the first."""
         if not self.cloud.is_paired():
             raise NotPairedError()
         c = _clean_consumer(consumer)
         with self._lock:
-            key, rec = self._find_managed_unlocked(c, external_id)
+            key, rec = self._find_managed_unlocked(c, external_id, device)
             if not key or not rec:
                 raise CloudError(f"Tracked document not found: {external_id}", status=404)
+            keys = [key]
+            if not device and page is None:
+                keys += [
+                    mk for mk, r in self._copies_unlocked(c, external_id)
+                    if mk != key and r.get("on_device") and not r.get("removed_on_device")
+                ]
+        results: list[dict[str, Any]] = []
+        failure: Exception | None = None
+        for mk in keys:
+            with self._lock:
+                rec = self._state["managed_docs"].get(mk)
+                dev = self._rec_device(rec) if rec else ""
+            if rec is None:
+                continue
+            try:
+                res = self._push_place_to_copy(
+                    mk, c, external_id, para_id=para_id, page=page, updated_at=updated_at, force=force
+                )
+            except (NotPairedError, AuthExpiredError):
+                raise
+            except Exception as exc:
+                failure = failure or exc
+                res = {"ok": False, "error": self.cloud.redact(str(exc))}
+            results.append({"device": dev, **res})
+        good = [r for r in results if r.get("ok")]
+        if failure is not None and not good:
+            raise failure
+        lead = next((r for r in good if not r.get("skipped")), good[0] if good else {"ok": True, "skipped": True, "reason": "not_on_device"})
+        return {**lead, "copies": results}
+
+    def _push_place_to_copy(
+        self,
+        key: str,
+        consumer: str,
+        external_id: str,
+        *,
+        para_id: str | None = None,
+        page: int | None = None,
+        updated_at: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        c = consumer
+        with self._lock:
+            rec = self._state["managed_docs"][key]
             if rec.get("consumer") == "":
                 rec["consumer"] = c
             if rec.get("removed_on_device") or not rec.get("doc_id"):
@@ -1580,10 +1881,13 @@ class SyncEngine:
             doc = self.cloud.cached_tree.docs.get(doc_id)
             if not doc or doc.is_deleted:
                 return {"ok": True, "skipped": True, "reason": "not_on_device"}
+            was = doc.hash
             res = self.cloud.set_reading_place(doc.doc_id, pdf_page=target_pg)
             with self._lock:
                 cur = self._state["managed_docs"][key]
-                cur["last_doc_hash"] = res["doc_hash"]
+                # A tablet change not read yet must still look new to the next check
+                if cur.get("last_doc_hash") == was:
+                    cur["last_doc_hash"] = res["doc_hash"]
                 cur["last_pushed_at"] = caller_at
                 cur["last_pushed_page"] = target_pg
                 cur["fallback_page"] = None
@@ -1607,24 +1911,51 @@ class SyncEngine:
         folder: str,
         mark_finished: bool = False,
         only_if_auto_move_finished: bool = False,
+        device: str | None = None,
     ) -> dict[str, Any]:
-        """Move a tracked document to a destination folder on the tablet."""
+        """Move a tracked document to a destination folder on the tablet (every tablet without `device`)."""
         if not self.cloud.is_paired():
             raise NotPairedError()
         if only_if_auto_move_finished and self.config.settings_values().get("auto_move_finished", "on") != "on":
             return {"ok": True, "skipped": True, "reason": "auto_move_finished_off"}
         c = _clean_consumer(consumer)
         with self._lock:
-            key, rec = self._find_managed_unlocked(c, external_id)
-            if not key or not rec:
-                raise CloudError(f"Tracked document not found: {external_id}", status=404)
+            keys = [
+                mk for mk, r in self._copies_unlocked(c, external_id)
+                if not device or self._rec_device(r) == device
+            ]
+        if not keys:
+            raise CloudError(f"Tracked document not found: {external_id}", status=404)
+        results: list[dict[str, Any]] = []
+        failure: Exception | None = None
+        for mk in keys:
+            try:
+                results.append(self._move_copy(mk, c, external_id, folder=folder, mark_finished=mark_finished))
+            except (NotPairedError, AuthExpiredError):
+                raise
+            except Exception as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
+        lead = next((r for r in results if not r.get("skipped")), results[0])
+        return {**lead, "copies": results}
+
+    def _move_copy(
+        self, key: str, consumer: str, external_id: str, *, folder: str, mark_finished: bool
+    ) -> dict[str, Any]:
+        c = consumer
+        with self._lock:
+            rec = self._state["managed_docs"].get(key) or {}
             if rec.get("consumer") == "":
                 rec["consumer"] = c
             if rec.get("removed_on_device") or not rec.get("doc_id"):
-                return {"ok": True, "skipped": True, "reason": "not_on_device"}
+                return {"ok": True, "skipped": True, "reason": "not_on_device", "device": self._rec_device(rec)}
             doc_id = str(rec["doc_id"])
-
-        norm_folder = _norm_folder_path(folder)
+            norm_folder = _norm_folder_path(folder)
+            if norm_folder and norm_folder == rec.get("base_folder"):
+                norm_folder = str(rec.get("folder") or norm_folder)
+            elif norm_folder and norm_folder == rec.get("base_finished_folder"):
+                norm_folder = str(rec.get("finished_folder") or norm_folder)
         with self._doc_lock(key):
             self.cloud.mirror(force=False)
             doc = self.cloud.cached_tree.docs.get(doc_id)
@@ -1636,21 +1967,22 @@ class SyncEngine:
                 self.mark_agent_created(dest.doc_id)
                 parent_id = dest.doc_id
             moved = False
+            was = doc.hash
             if doc.parent != parent_id:
                 self.cloud.move_or_rename(doc.doc_id, new_parent_id=parent_id)
                 moved = True
             now = _utc_now()
             with self._lock:
                 cur = self._state["managed_docs"][key]
-                cur["last_doc_hash"] = self.cloud.cached_tree.docs[doc.doc_id].hash
+                if cur.get("last_doc_hash") == was:
+                    cur["last_doc_hash"] = self.cloud.cached_tree.docs[doc.doc_id].hash
                 cur["on_device"] = True
                 if mark_finished:
                     cur["in_finished"] = True
                     cur["marked_finished"] = True
                     cur["state"] = "in_finished"
                 else:
-                    fin_prefix = self._finished_prefix(cur)
-                    in_fin = bool(fin_prefix and self.cloud.doc_path(doc.doc_id).lower().startswith(fin_prefix))
+                    in_fin = self._is_in_finished(cur, self.cloud.doc_path(doc.doc_id))
                     cur["in_finished"] = in_fin
                     cur["state"] = "in_finished" if in_fin else "synced"
                 cur["last_synced_at"] = now
@@ -1665,10 +1997,10 @@ class SyncEngine:
                 pub = self._public_managed_doc(cur, include_annotations=False)
             if moved:
                 self.notify_consumers("document_updated", consumer=c, external_id=external_id, state=pub["state"])
-            return {"ok": True, "moved": moved, "doc_id": doc.doc_id, "folder": norm_folder, "document": pub}
+            return {"ok": True, "moved": moved, "device": self._rec_device(cur), "doc_id": doc.doc_id, "folder": norm_folder, "document": pub}
 
-    def remove_managed_doc(self, consumer: str, external_id: str) -> dict[str, Any]:
-        """Move a plugin-uploaded copy of a tracked document to the tablet's Trash.
+    def remove_managed_doc(self, consumer: str, external_id: str, *, device: str | None = None) -> dict[str, Any]:
+        """Move plugin-uploaded copies of a tracked document (one tablet's, or all) to Trash.
 
         Refuses to delete anything not created by Loam or an agent. Keeps all synced notes.
         """
@@ -1676,9 +2008,19 @@ class SyncEngine:
             raise NotPairedError()
         c = _clean_consumer(consumer)
         with self._lock:
-            key, rec_ref = self._find_managed_unlocked(c, external_id)
-            key = key or f"{c}:{external_id}"
-            rec = dict(rec_ref or {})
+            keys = [
+                mk for mk, r in self._copies_unlocked(c, external_id)
+                if not device or self._rec_device(r) == device
+            ]
+        if not keys:
+            return {"ok": True, "external_id": external_id, "doc_id": None, "trashed": False}
+        results = [self._remove_copy(mk, c, external_id) for mk in keys]
+        return {**next((r for r in results if r["trashed"]), results[0]), "copies": results}
+
+    def _remove_copy(self, key: str, consumer: str, external_id: str) -> dict[str, Any]:
+        c = consumer
+        with self._lock:
+            rec = dict(self._state["managed_docs"].get(key) or {})
 
         with self._doc_lock(key):
             with self._lock:
@@ -1706,7 +2048,7 @@ class SyncEngine:
                     self._save_state()
 
                 self.notify_consumers("document_removed", consumer=c, external_id=external_id, state="none")
-                return {"ok": True, "external_id": external_id, "doc_id": doc_id, "trashed": trashed}
+                return {"ok": True, "external_id": external_id, "device": self._rec_device(rec), "doc_id": doc_id, "trashed": trashed}
             except (NotPairedError, AuthExpiredError):
                 raise
             except Exception as exc:
@@ -1716,15 +2058,18 @@ class SyncEngine:
                 with self._lock:
                     self._active_ops.pop(key, None)
 
-    def _finished_prefix(self, rec: dict[str, Any]) -> str:
-        ff = _norm_folder_path(str(rec.get("finished_folder") or ""))
-        if not ff:
-            return ""
-        return f"/{ff.lower()}/"
+    @staticmethod
+    def _is_in_finished(rec: dict[str, Any], doc_path: str) -> bool:
+        """In this tablet's Finished folder, or the shared one from before tablets had their own."""
+        for k in ("finished_folder", "base_finished_folder"):
+            ff = _norm_folder_path(str(rec.get(k) or ""))
+            if ff and doc_path.lower().startswith(f"/{ff.lower()}/"):
+                return True
+        return False
 
     # -------- Core Sync Cycle --------
 
-    def run_sync(self, *, force: bool = False, only_managed_key: str | None = None) -> dict[str, Any]:
+    def run_sync(self, *, force: bool = False, only_managed_key: str | set[str] | None = None) -> dict[str, Any]:
         """Execute one sync cycle: mirror root hash, extract changes for tracked documents,
         and write Markdown notes for opted-in standalone documents & notebooks."""
         if not self._sync_lock.acquire(blocking=False):
@@ -1742,6 +2087,7 @@ class SyncEngine:
             "notebooks_synced": [],
         }
         changed_consumers: set[str] = set()
+        only_keys = {only_managed_key} if isinstance(only_managed_key, str) else only_managed_key
         try:
             if not self.cloud.is_paired():
                 self.notify_consumers("status_updated")
@@ -1758,11 +2104,19 @@ class SyncEngine:
             summary["generation"] = tree.generation
 
             # 2. Pull tracked peer-plugin documents
+            if only_keys is None and self._arrange_device_folders():
+                changed_consumers.update(
+                    str(r.get("consumer")) for r in self._state["managed_docs"].values()
+                    if isinstance(r, dict) and r.get("consumer")
+                )
+            places_before = {
+                mk: r.get("place") for mk, r in (self._state.get("managed_docs") or {}).items() if isinstance(r, dict)
+            }
             if vals.get("sync_sent_docs", "on") == "on":
                 for mk, rec in list((self._state.get("managed_docs") or {}).items()):
                     if not isinstance(rec, dict):
                         continue
-                    if only_managed_key and mk != only_managed_key:
+                    if only_keys and mk not in only_keys:
                         continue
                     if mk in self._active_ops:
                         continue
@@ -1793,8 +2147,7 @@ class SyncEngine:
                                     changed_consumers.add(consumer)
                             continue
 
-                        fin_prefix = self._finished_prefix(rec)
-                        in_fin = bool(fin_prefix and self.cloud.doc_path(doc.doc_id).lower().startswith(fin_prefix))
+                        in_fin = self._is_in_finished(rec, self.cloud.doc_path(doc.doc_id))
                         prev_in_fin = bool(rec.get("in_finished"))
                         if rec.get("removed_on_device") or prev_in_fin != in_fin:
                             now = _utc_now()
@@ -1829,8 +2182,10 @@ class SyncEngine:
                         summary["doc_errors"].append(err_info)
                         continue
 
+                self._share_places(places_before)
+
             # 3. Standalone opted-in documents & notebooks -> vault Markdown notes
-            if only_managed_key is None and (root_changed or force):
+            if only_keys is None and (root_changed or force):
                 self._sync_opt_in_documents(summary, force=force)
 
             had_pause = bool(self._state.get("paused_since"))
@@ -1891,8 +2246,7 @@ class SyncEngine:
         # 1. `finished` tag or move into `finished_folder`
         doc_path = self.cloud.doc_path(doc.doc_id)
         has_fin_tag = any(t.lower() == "finished" for t in doc.tags)
-        fin_prefix = self._finished_prefix(rec)
-        in_fin_folder = bool(fin_prefix and doc_path.lower().startswith(fin_prefix))
+        in_fin_folder = self._is_in_finished(rec, doc_path)
         marked_finished = bool(has_fin_tag or in_fin_folder)
         if marked_finished and not rec.get("marked_finished"):
             rec["marked_finished"] = True
@@ -2092,6 +2446,7 @@ class SyncEngine:
                         "needs_review": False,
                         "page_tags": ptags,
                         "highlight_color": hl.color,
+                        "_box": _highlight_box(hl),
                     })
                     page_had_mark = True
 
@@ -2162,6 +2517,8 @@ class SyncEngine:
                     "page_tags": ptags,
                     "highlight_color": None,
                 })
+
+        annotations = _join_highlight_annotations(annotations, page_map, anchor_map)
 
         ann_hash = hashlib.sha256(
             json.dumps(annotations, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -3247,6 +3604,7 @@ class SyncEngine:
         typeset: bool | None = None,
         tags: list[str] | None = None,
         sync_to_vault: bool = False,
+        device: str | None = None,
     ) -> dict[str, Any]:
         """Upload any vault-relative or absolute `.pdf` or `.epub` to the reMarkable.
 
@@ -3262,7 +3620,7 @@ class SyncEngine:
         if ext not in ("pdf", "epub"):
             raise CloudError("Only .pdf and .epub files can be uploaded to reMarkable.", status=400)
 
-        model = self.effective_device_model()
+        model = self.resolve_device(device)
         cache_stem = _safe_key(f"upload_{src.stem}_{hashlib.sha256(str(src).encode('utf-8')).hexdigest()[:8]}")
         try:
             artifact_path, upload_fmt, page_map, map_path, anchor_path, warning = self._prepare_upload_artifact(

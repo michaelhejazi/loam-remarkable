@@ -6,7 +6,7 @@ import os
 import re
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,10 @@ _SCAN_SKIP_TOP = frozenset({
 })
 
 DEFAULTS: dict[str, str] = {
+    "devices": "",
+    "text_size_paper_pro": "standard",
+    "text_size_move": "standard",
+    "text_size_rm2": "standard",
     "device_model": "auto",
     "sync_enabled": "on",
     "sync_interval": "3m",
@@ -75,8 +79,16 @@ INTERVAL_SECONDS: dict[str, int] = {
     "30m": 1800,
 }
 
-VALID_MODELS = ("auto", "paper_pro", "rm2")
+VALID_MODELS = ("auto", "paper_pro", "move", "rm2")
+DEVICE_ORDER = ("paper_pro", "move", "rm2")
+VALID_TEXT_SIZES = ("small", "standard", "large")
 VALID_PLACE_MODES = ("auto", "write", "fallback")
+
+
+def clean_device_list(raw: str) -> list[str]:
+    """Known tablet ids from a comma-separated setting, in a fixed order."""
+    asked = {x.strip() for x in str(raw or "").split(",")}
+    return [m for m in DEVICE_ORDER if m in asked]
 
 
 def normalize_vault_folder(raw: str, vault_root: Path) -> tuple[str, Path]:
@@ -227,6 +239,20 @@ class DeviceSpec:
     font_size_pt: float
     leading_em: float
     heading_size_pt: float
+    folder_name: str = ""
+    unit_mm: float = 1.0  # scale for the typesetter's vertical gaps, insets and rules
+    figure_width_frac: float = 0.88
+    figure_max_height_mm: float = 85.0
+
+    def with_text_size(self, text_size: str | None) -> "DeviceSpec":
+        k = TEXT_SIZE_SCALE.get(text_size or "standard", 1.0)
+        if k == 1.0:
+            return self
+        return replace(
+            self,
+            font_size_pt=round(self.font_size_pt * k, 2),
+            heading_size_pt=round(self.heading_size_pt * k, 2),
+        )
 
     @property
     def text_width_mm(self) -> float:
@@ -258,6 +284,8 @@ class DeviceSpec:
         }
 
 
+TEXT_SIZE_SCALE: dict[str, float] = {"small": 0.9, "standard": 1.0, "large": 1.14}
+
 DEVICE_SPECS: dict[str, DeviceSpec] = {
     "paper_pro": DeviceSpec(
         id="paper_pro",
@@ -276,6 +304,29 @@ DEVICE_SPECS: dict[str, DeviceSpec] = {
         font_size_pt=12.5,
         leading_em=0.72,
         heading_size_pt=17.5,
+        folder_name="Paper Pro",
+    ),
+    "move": DeviceSpec(
+        id="move",
+        name="reMarkable Paper Pro Move",
+        short_name="Move",
+        screen_inches='7.3"',
+        px_width=954,
+        px_height=1696,
+        ppi=264,
+        page_width_mm=91.8,
+        page_height_mm=163.2,
+        margin_left_mm=8.0,
+        margin_right_mm=8.0,
+        margin_top_mm=11.0,
+        margin_bottom_mm=12.0,
+        font_size_pt=10.5,
+        leading_em=0.66,
+        heading_size_pt=14.0,
+        folder_name="Move",
+        unit_mm=0.58,
+        figure_width_frac=1.0,
+        figure_max_height_mm=78.0,
     ),
     "rm2": DeviceSpec(
         id="rm2",
@@ -294,6 +345,7 @@ DEVICE_SPECS: dict[str, DeviceSpec] = {
         font_size_pt=12.0,
         leading_em=0.68,
         heading_size_pt=16.0,
+        folder_name="reMarkable 2",
     ),
 }
 
@@ -547,6 +599,10 @@ class Config:
                 out[k] = v
         if out["device_model"] not in VALID_MODELS:
             out["device_model"] = DEFAULTS["device_model"]
+        out["devices"] = ",".join(clean_device_list(out["devices"]))
+        for model in DEVICE_ORDER:
+            if out[f"text_size_{model}"] not in VALID_TEXT_SIZES:
+                out[f"text_size_{model}"] = "standard"
         if out["sync_interval"] not in INTERVAL_SECONDS:
             out["sync_interval"] = DEFAULTS["sync_interval"]
         if out["place_mode"] not in VALID_PLACE_MODES:
@@ -569,6 +625,14 @@ class Config:
         val = str(value)
         if key == "device_model" and val not in VALID_MODELS:
             raise ValueError(f"device_model must be one of {VALID_MODELS}")
+        if key == "devices":
+            asked = [x.strip() for x in val.split(",") if x.strip()]
+            unknown = [x for x in asked if x not in DEVICE_ORDER]
+            if unknown:
+                raise ValueError(f"devices takes a comma-separated list of {', '.join(DEVICE_ORDER)}")
+            val = ",".join(clean_device_list(val))
+        if key.startswith("text_size_") and val not in VALID_TEXT_SIZES:
+            raise ValueError(f"{key} must be one of {VALID_TEXT_SIZES}")
         if key == "sync_interval" and val not in INTERVAL_SECONDS:
             raise ValueError(f"sync_interval must be one of {list(INTERVAL_SECONDS)}")
         if key == "place_mode" and val not in VALID_PLACE_MODES:
@@ -607,6 +671,9 @@ class Config:
             os.replace(tmp, self.values_path)
 
         return self.settings_values()
+
+    def text_size_for(self, model: str) -> str:
+        return self.settings_values().get(f"text_size_{model}", "standard")
 
     def parse_csv_setting(self, key: str) -> list[str]:
         raw = self.settings_values().get(key, "")

@@ -29,6 +29,14 @@ from typesetter import TypesetOOMError, TypstMissingError
 _MAX_ANCHOR_BODY = 64 * 1024 * 1024  # 64 MiB for multi-book anchor_map JSON over loopback
 
 
+def _device_arg(raw: Any) -> str | None:
+    """One tablet's id, or None for all of them."""
+    val = str(raw or "").strip()
+    if val and val not in DEVICE_SPECS:
+        raise ValueError(f"Unknown tablet: {val}. Use one of {', '.join(DEVICE_SPECS)}.")
+    return val or None
+
+
 def create_app(
     config: Config | None = None,
     *,
@@ -295,6 +303,8 @@ def create_app(
                     "tags": body.get("tags") if isinstance(body.get("tags"), list) else None,
                     "anchor_map": anchor_map,
                     "callback_url": body.get("callback_url"),
+                    "device": _device_arg(body.get("device")),
+                    "place": body.get("place") if isinstance(body.get("place"), dict) else None,
                 }
                 if body.get("sync"):
                     out = eng.send_managed_doc(**kwargs)
@@ -326,7 +336,7 @@ def create_app(
                 eid = unquote(m_doc.group(1))
                 consumer = q1("consumer") or "default"
                 inc_ann = q1("include_annotations", "1").lower() not in ("0", "false", "no")
-                doc = eng.get_managed_doc(consumer, eid, include_annotations=inc_ann)
+                doc = eng.get_managed_doc(consumer, eid, include_annotations=inc_ann, device=q1("device") or None)
                 if not doc:
                     return self._send_json(404, {"ok": False, "error": f"Tracked document not found: {eid}"})
                 return self._send_json(200, {"ok": True, "version": 2, "document": doc})
@@ -342,6 +352,7 @@ def create_app(
                     page=int(body["page"]) if body.get("page") is not None else None,
                     updated_at=body.get("updated_at"),
                     force=bool(body.get("force", False)),
+                    device=_device_arg(body.get("device")),
                 )
                 return self._send_json(200, out)
 
@@ -357,6 +368,7 @@ def create_app(
                     folder=str(body["folder"]),
                     mark_finished=bool(body.get("mark_finished", False)),
                     only_if_auto_move_finished=bool(body.get("only_if_auto_move_finished", False)),
+                    device=_device_arg(body.get("device")),
                 )
                 return self._send_json(200, out)
 
@@ -374,7 +386,9 @@ def create_app(
             if m_remove and method == "POST":
                 eid = unquote(m_remove.group(1))
                 body = self._read_json()
-                out = eng.remove_managed_doc(str(body.get("consumer") or "default"), eid)
+                out = eng.remove_managed_doc(
+                    str(body.get("consumer") or "default"), eid, device=_device_arg(body.get("device"))
+                )
                 return self._send_json(200, out)
 
             m_sync_one = re.fullmatch(r"/documents/([^/]+)/sync", rest)
@@ -382,13 +396,17 @@ def create_app(
                 eid = unquote(m_sync_one.group(1))
                 body = self._read_json()
                 consumer = str(body.get("consumer") or "default")
+                device = _device_arg(body.get("device"))
                 with eng._lock:
-                    mk, rec = eng._find_managed_unlocked(consumer, eid)
-                if not mk or not rec:
+                    keys = {
+                        mk for mk, r in eng._copies_unlocked(consumer, eid)
+                        if not device or eng._rec_device(r) == device
+                    }
+                if not keys:
                     return self._send_json(404, {"ok": False, "error": f"Tracked document not found: {eid}"})
                 force = bool(body.get("force", True))
-                res = eng.run_sync(force=force, only_managed_key=mk)
-                doc = eng.get_managed_doc(consumer, eid, include_annotations=True)
+                res = eng.run_sync(force=force, only_managed_key=keys)
+                doc = eng.get_managed_doc(consumer, eid, include_annotations=True, device=device)
                 return self._send_json(200, {"ok": res.get("ok", True), "sync": res, "document": doc})
 
             if rest == "/poll" and method == "POST":
@@ -501,6 +519,7 @@ def create_app(
                     typeset=typeset_arg,
                     tags=body.get("tags"),
                     sync_to_vault=bool(body.get("sync_to_vault", False)),
+                    device=_device_arg(body.get("device")),
                 )
                 return self._send_json(201, out)
 

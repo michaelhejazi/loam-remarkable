@@ -1041,6 +1041,63 @@ class RemarkablePluginTests(unittest.TestCase):
 
     # -------- 6. Original PDF Sent As-Is + Text-Matched Highlights --------
 
+    def test_highlight_lines_join_into_one_highlight(self) -> None:
+        from sync_engine import _join_highlight_annotations
+
+        text = (
+            "The main similarities: genes and ideas are both replicators; knowledge is hard to vary. "
+            "The main difference: human knowledge can be explanatory. A last sentence stands alone."
+        )
+        cut1, cut2 = text.index("The main difference"), text.index("A last")
+        amap = {"paragraphs": [
+            {"id": "p0", "text": "Before it.", "sentences": [{"id": "s0", "text": "Before it."}]},
+            {"id": "p1", "text": text, "sentences": [
+                {"id": "s1", "text": text[:cut1].strip()},
+                {"id": "s2", "text": text[cut1:cut2].strip()},
+                {"id": "s3", "text": text[cut2:].strip()},
+            ]},
+            {"id": "p2", "text": "After it.", "sentences": [{"id": "s4", "text": "After it."}]},
+        ]}
+        pmap = {"pages": {"5": [{"para_id": "p0"}, {"para_id": "p1"}], "6": [{"para_id": "p1"}, {"para_id": "p2"}]}}
+
+        def ann(key: str, page: int, words: str, x: float, y: float, color: str = "gray") -> dict[str, Any]:
+            return {
+                "external_id": key, "kind": "highlight", "page": page, "para_id": "p1", "sent_id": "s1", "scope": 1,
+                "candidate_para_ids": ["p0", "p1", "p2"], "text": words, "raw_text": words, "page_tags": [],
+                "highlight_color": color, "_box": {"x": x, "y": y, "h": 40.0},
+            }
+
+        # As the Move saved it: a piece per line, one line in the wrong order, on over the page
+        lines = [
+            ann("a", 5, "The main", 700, 100),
+            ann("c", 5, "genes and ideas are both replicators;", 300, 140),
+            ann("b", 5, "similarities:", 100, 141),
+            ann("d", 5, "knowledge is hard to vary.", 100, 180),
+            ann("e", 6, "The main", 100, 60),
+            ann("f", 6, "main difference: human knowledge can be", 180, 60),
+            ann("g", 6, "explanatory.", 100, 100),
+            {"external_id": "n", "kind": "inserted_page", "page": 6},
+        ]
+        out = _join_highlight_annotations([dict(a) for a in lines], pmap, amap)
+        self.assertEqual([a["external_id"] for a in out], ["a", "n"])
+        self.assertEqual(out[0]["text"], text[:cut2].strip())
+        self.assertEqual(out[0]["joined_ids"], ["b", "c", "d", "e", "f", "g"])
+        self.assertEqual((out[0]["page"], out[0]["para_id"]), (5, "p1"))
+        self.assertFalse(any("_box" in a for a in out))
+
+        # Another colour, a gap in the words, or another paragraph stays apart
+        apart = _join_highlight_annotations([
+            ann("a", 5, "The main similarities:", 100, 100),
+            ann("b", 5, "genes and ideas are both replicators;", 100, 140, "yellow"),
+            ann("c", 6, "A last sentence", 100, 60),
+            ann("d", 6, "After it.", 100, 100),
+        ], pmap, amap)
+        self.assertEqual([a["external_id"] for a in apart], ["a", "b", "c", "d"])
+        self.assertFalse(any("joined_ids" in a for a in apart))
+
+        # Without the book's own text there is nothing to join by
+        self.assertEqual(len(_join_highlight_annotations([dict(a) for a in lines], pmap, None)), len(lines))
+
     def test_original_pdf_page_map_and_text_matched_highlights(self) -> None:
         from typesetter import build_pdf_page_map
 
@@ -1632,6 +1689,139 @@ class RemarkablePluginTests(unittest.TestCase):
             if rm_srv is not None:
                 rm_srv.shutdown()
                 rm_srv.server_close()
+            mock_cloud.stop()
+
+    def test_two_tablets_copies_folders_places_and_text_size(self) -> None:
+        """A second tablet gives each its own copy, page size and folder; existing books move into
+        the first tablet's folder unless refiled; a page turned on one follows on the other."""
+        import pymupdf
+
+        mock_cloud = MockRemarkableCloud()
+        cloud_url = mock_cloud.start()
+        try:
+            docs_dir = self.tmp / "vault" / "Docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("One", "Refiled"):
+                _make_sample_epub(docs_dir / f"{name}.epub", title=name)
+            cfg = self._make_config(mock_cloud_url=cloud_url)
+            cloud = RemarkableCloudClient(cfg)
+            eng = SyncEngine(cfg, cloud=cloud, vision=VisionTranscriber(cfg))
+            cloud.register_device("pair1234")
+
+            def path_of(doc_id: str) -> str:
+                return cloud.doc_path(doc_id)
+
+            def send(eid: str, title: str, **kw: Any) -> dict[str, Any]:
+                return eng.send_managed_doc(consumer="reading", external_id=eid, file_path=f"Docs/{title}.epub", title=title, **kw)
+
+            # One tablet: nothing about folders or keys changes
+            cfg.set_setting("device_model", "paper_pro")
+            pro_id = send("one", "One")["doc_id"]
+            refiled_id = send("two", "Refiled")["doc_id"]
+            self.assertEqual(path_of(pro_id), "/Loam/One")
+            self.assertEqual([d["id"] for d in eng.service_status()["devices"]], ["paper_pro"])
+            eng.run_sync(force=True)
+            self.assertEqual(path_of(pro_id), "/Loam/One")
+            mine = cloud.ensure_folder_path("Loam/Essays")
+            cloud.move_or_rename(refiled_id, new_parent_id=mine.doc_id)
+
+            # Choosing two tablets files the existing copy, and leaves the refiled one alone
+            with self.assertRaises(ValueError):
+                cfg.set_setting("devices", "paper_pro,kindle")
+            cfg.set_setting("devices", "move,paper_pro")
+            self.assertEqual(eng.effective_devices(), ["paper_pro", "move"])
+            eng.run_sync()
+            self.assertEqual(path_of(pro_id), "/Loam/Paper Pro/One")
+            self.assertEqual(path_of(refiled_id), "/Loam/Essays/Refiled")
+            puts = len(mock_cloud.requests)
+            eng.run_sync()
+            self.assertFalse([r for r in mock_cloud.requests[puts:] if r[0] == "PUT"])
+
+            # The Move's copy is its own document, in its own folder, at its own page size
+            anchor = json.loads(Path(eng._state["managed_docs"]["reading:one"]["anchor_cache_path"]).read_text())
+            later = anchor["paragraphs"][-1]["id"]
+            out = send("one", "One", device="move", place={"para_id": later, "updated_at": "2026-12-26T00:00:00Z"})
+            move_id = out["doc_id"]
+            self.assertNotEqual(move_id, pro_id)
+            self.assertEqual(path_of(move_id), "/Loam/Move/One")
+            self.assertEqual(set(eng._state["managed_docs"]), {"reading:one", "reading:one@move", "reading:two"})
+            self.assertEqual(eng._state["managed_docs"]["reading:one"]["doc_id"], pro_id)
+            move_map = json.loads(Path(eng._state["managed_docs"]["reading:one@move"]["page_map_path"]).read_text())
+            self.assertGreater(move_map["para_to_page"][later], 1)
+            self.assertEqual(out["document"]["tablet_page"], move_map["para_to_page"][later])
+            pdf = pymupdf.open(eng.config.typeset_dir / "reading_one_move.pdf")
+            self.assertAlmostEqual(pdf[0].rect.width * 25.4 / 72, 91.8, delta=0.3)
+            self.assertAlmostEqual(pdf[0].rect.height * 25.4 / 72, 163.2, delta=0.3)
+            standard = [round(s["size"], 1) for b in pdf[len(pdf) - 1].get_text("dict")["blocks"] for l in b.get("lines", []) for s in l["spans"]]
+            pdf.close()
+
+            # Sending again to one tablet uses its record; the app can ask for one copy or the lot
+            self.assertEqual(eng._key_for_send_unlocked("reading", "one", "move")[0], "reading:one@move")
+            docs = [d for d in eng.list_managed_docs(consumer="reading")["documents"] if d["external_id"] == "one"]
+            self.assertEqual({d["device_model"] for d in docs}, {"paper_pro", "move"})
+            self.assertEqual(eng.get_managed_doc("reading", "one", device="move")["doc_id"], move_id)
+
+            # A page turned on the Pro shows up on the Move, at the Move's own page number
+            pro_map = json.loads(Path(eng._state["managed_docs"]["reading:one"]["page_map_path"]).read_text())
+            eng.run_sync()
+            cloud.set_reading_place(pro_id, pdf_page=2)
+            eng.run_sync()
+            place = eng.get_managed_doc("reading", "one", device="paper_pro")["place"]
+            self.assertEqual(place["page"], 2)
+            self.assertEqual(
+                eng.get_managed_doc("reading", "one", device="move")["tablet_page"], move_map["para_to_page"][place["para_id"]]
+            )
+            eng.run_sync(force=True)
+            self.assertIsNone(eng.get_managed_doc("reading", "one", device="move")["place"])
+
+            # A place from the app goes to both
+            first = next(p for p in anchor["paragraphs"] if p["id"] in pro_map["para_to_page"])["id"]
+            res = eng.push_managed_doc_place("reading", "one", para_id=first, updated_at="2099-01-01T00:00:00Z")
+            self.assertEqual({r["device"] for r in res["copies"]}, {"paper_pro", "move"})
+
+            # Finished files each copy under its own tablet; removing one leaves the other
+            res = eng.move_managed_doc("reading", "one", folder="Loam/Finished", mark_finished=True)
+            self.assertEqual(path_of(pro_id), "/Loam/Paper Pro/Finished/One")
+            self.assertEqual(path_of(move_id), "/Loam/Move/Finished/One")
+            eng.run_sync(force=True)
+            self.assertTrue(all(d["in_finished"] for d in eng.list_managed_docs(consumer="reading")["documents"] if d["external_id"] == "one"))
+            eng.remove_managed_doc("reading", "one", device="move")
+            self.assertEqual(cloud.cached_tree.docs[move_id].parent, "trash")
+            self.assertEqual(path_of(pro_id), "/Loam/Paper Pro/Finished/One")
+            self.assertNotIn("reading:one@move", eng._state["managed_docs"])
+
+            # Text size belongs to the tablet; back to one tablet, books stay where they are
+            cfg.set_setting("text_size_move", "large")
+            send("one", "One", device="move")
+            pdf = pymupdf.open(eng.config.typeset_dir / "reading_one_move.pdf")
+            large = [round(s["size"], 1) for b in pdf[len(pdf) - 1].get_text("dict")["blocks"] for l in b.get("lines", []) for s in l["spans"]]
+            pdf.close()
+            self.assertGreater(max(set(large), key=large.count), max(set(standard), key=standard.count))
+            cfg.set_setting("devices", "paper_pro")
+            eng.run_sync(force=True)
+            self.assertEqual(path_of(pro_id), "/Loam/Paper Pro/Finished/One")
+        finally:
+            mock_cloud.stop()
+
+    def test_move_keeps_tablet_changes_not_read_yet(self) -> None:
+        """Filing a document whose tablet changes were not pulled yet leaves them to be pulled."""
+        mock_cloud = MockRemarkableCloud()
+        cloud_url = mock_cloud.start()
+        try:
+            docs_dir = self.tmp / "vault" / "Docs"
+            docs_dir.mkdir(parents=True, exist_ok=True)
+            _make_sample_epub(docs_dir / "One.epub", title="One")
+            cfg = self._make_config(mock_cloud_url=cloud_url)
+            cloud = RemarkableCloudClient(cfg)
+            eng = SyncEngine(cfg, cloud=cloud, vision=VisionTranscriber(cfg))
+            cloud.register_device("pair1234")
+            doc_id = eng.send_managed_doc(consumer="reading", external_id="one", file_path="Docs/One.epub", title="One")["doc_id"]
+            cloud.set_reading_place(doc_id, pdf_page=2)  # the tablet turned a page
+            cfg.set_setting("devices", "paper_pro,move")
+            eng.run_sync()
+            self.assertEqual(cloud.doc_path(doc_id), "/Loam/Paper Pro/One")
+            self.assertEqual(eng.get_managed_doc("reading", "one")["place"]["page"], 2)
+        finally:
             mock_cloud.stop()
 
     def test_standalone_epub_map_and_python_typst_backend(self) -> None:
@@ -2761,6 +2951,43 @@ class RemarkablePluginTests(unittest.TestCase):
             # Blockquote hanging indent + footnote divider rule
             self.assertIn("hanging-indent: 1.4em", typ)
             self.assertIn("length: 24%", typ)
+
+    def test_link_tagging_crash_is_retried_keeping_links(self) -> None:
+        """Typst's link crash is worked round, links last to go; other errors still surface."""
+        from unittest import mock
+        import typesetter as ts
+
+        bug = "Typst compile failed (1): error: internal error: expected link ancestor in logical tree"
+        src = "#set text(hyphenate: true)\nBODY"
+
+        def run(backend: str, *errors: str) -> tuple[list[tuple[str, bool]], str]:
+            seen: list[tuple[str, bool]] = []
+            with tempfile.TemporaryDirectory() as d:
+                typ = Path(d) / "book.typ"
+                typ.write_text(src, encoding="utf-8")
+
+                def fake(cmd, *, stage, timeout=0):
+                    seen.append((typ.read_text(encoding="utf-8"), "--no-pdf-tags" in cmd))
+                    if len(seen) <= len(errors):
+                        raise RuntimeError(errors[len(seen) - 1])
+
+                with mock.patch.object(ts, "_run_typst", side_effect=fake):
+                    try:
+                        ts._compile_typst(["typst"], backend, typ, Path(d) / "o.pdf")
+                        end = typ.read_text(encoding="utf-8")
+                        self.assertEqual(end, seen[-1][0])
+                    except RuntimeError as exc:
+                        end = str(exc)
+            return seen, end
+
+        self.assertEqual(run("cli"), ([(src, False)], src))
+        self.assertEqual(run("cli", bug), ([(src, False), (src, True)], src))
+        plain = src.replace("true", "false")
+        self.assertEqual(run("python", bug), ([(src, False), (plain, False)], plain))
+        # An older Typst that doesn't know the flag still reaches the next way round
+        self.assertEqual(run("cli", bug, "unexpected argument")[1], plain)
+        self.assertEqual(run("cli", bug, bug, bug, bug)[1], bug)
+        self.assertEqual(run("cli", "error: unknown variable"), ([(src, False)], "error: unknown variable"))
 
 
 if __name__ == "__main__":

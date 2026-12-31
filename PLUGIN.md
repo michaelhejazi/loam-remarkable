@@ -1,7 +1,7 @@
 ---
 id: remarkable
 name: reMarkable
-version: 1.0.7
+version: 1.1.2
 author: Michael Hejazi
 api: 0
 kind: [extension]
@@ -43,15 +43,36 @@ contributes:
       run: .venv/bin/python server/poll.py
       timeout: 300
   settings.entry:
+    - key: devices
+      label: Your tablets
+      note: Comma-separated tablets that books are made for (paper_pro, move, rm2). With two or more, each has its own folder inside Loam. Empty uses the tablet model below.
+      default: ""
+    - key: text_size_paper_pro
+      label: Text size on Paper Pro
+      note: Applies to EPUBs sent from now on.
+      choices: ["small", "standard", "large"]
+      default: "standard"
+    - key: text_size_move
+      label: Text size on Paper Pro Move
+      note: Applies to EPUBs sent from now on.
+      choices: ["small", "standard", "large"]
+      default: "standard"
+    - key: text_size_rm2
+      label: Text size on reMarkable 2
+      note: Applies to EPUBs sent from now on.
+      choices: ["small", "standard", "large"]
+      default: "standard"
     - key: device_model
-      label: Device model
-      note: Read from the cloud when available; otherwise pick your tablet so EPUBs typeset to its exact screen.
-      choices: ["auto", "paper_pro", "rm2"]
+      label: Tablet model
+      note: Used only when no tablets are chosen above.
+      choices: ["auto", "paper_pro", "move", "rm2"]
       labels:
         auto: "Auto (from cloud)"
         paper_pro: "reMarkable Paper Pro (11.8\")"
+        move: "reMarkable Paper Pro Move (7.3\")"
         rm2: "reMarkable 2 (10.3\")"
       default: "auto"
+      advanced: true
     - key: sync_enabled
       label: Automatic sync
       note: Checks your reMarkable cloud every 3 minutes by default using its lightweight root hash.
@@ -144,7 +165,8 @@ Connect your reMarkable tablet directly to Loam. Browse, search, and read anythi
 ## What you can do
 
 - **Pair once with a one-time code:** Open [my.remarkable.com/device/desktop/connect](https://my.remarkable.com/device/desktop/connect), copy the 8-character code, and paste it in **Settings › Plugins › reMarkable**. Your device token stays in private local storage (`0600`) and is never printed or synced to git.
-- **Standalone EPUB typesetting:** EPUBs are typeset with bundled Typst (`Libertinus Serif`, cover image, nested PDF bookmarks, internal links, tables, block quotes, and an exact paragraph map built directly from the EPUB) sized for reMarkable Paper Pro (11.8") or reMarkable 2 (10.3"). PDFs go over untouched.
+- **Standalone EPUB typesetting:** EPUBs are typeset with bundled Typst (`Libertinus Serif`, cover image, nested PDF bookmarks, internal links, tables, block quotes, and an exact paragraph map built directly from the EPUB) set for the exact screen of reMarkable Paper Pro (11.8"), Paper Pro Move (7.3") or reMarkable 2 (10.3"), in one of three text sizes. PDFs go over untouched.
+- **More than one tablet:** Choose your tablets in Settings. A document can be on one or several, each with pages set for its own screen, in its own folder inside `Loam`. Turning a page on one moves the others to the same place, and marks from all of them come back together.
 - **Opt-in vault sync:** Nothing on your tablet enters your vault until you tag it `loam` on the device or switch on its folder or item in Settings. Choose your own vault folders for documents, notebooks, and ink images. Deleting something on your tablet never deletes your vault notes.
 - **Full agent access:** Every persona can list, search, read (exact highlight text with colors, typed text, transcribed handwriting, PDF text, rendered page images), extract all annotations from long documents, export annotated PDFs/PNGs/Markdown/originals, upload from your vault, organize folders, rename, move (including restoring from Trash), tag, star, and jump pages. Deleting anything an agent did not put on the tablet waits for the owner's direct yes.
 - **Open peer service (`remarkable.sync` v2):** Other Loam plugins can send files (with optional paragraph/sentence anchor maps), pull annotations and reading place changes, push reading place, move documents, and remove files they sent — all over loopback.

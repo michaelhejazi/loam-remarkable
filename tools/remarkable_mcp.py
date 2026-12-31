@@ -29,7 +29,7 @@ DOC_REF = {
 TOOLS = [
     {
         "name": "remarkable_status",
-        "description": "Check reMarkable pairing state, detected/selected device model (Paper Pro or rM2), sync health, configured vault folders, Typst/vision availability, settings, and lastOpened verification state.",
+        "description": "Check reMarkable pairing state, detected/selected device model (Paper Pro, Paper Pro Move, rM2), sync health, configured vault folders, Typst/vision availability, settings, and lastOpened verification state.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -136,7 +136,7 @@ TOOLS = [
     },
     {
         "name": "remarkable_upload",
-        "description": "Upload a vault-relative or absolute .pdf or .epub file to the reMarkable. EPUBs are typeset to the active tablet screen with an exact paragraph map by default (pass typeset=false to send the raw EPUB).",
+        "description": "Upload a vault-relative or absolute .pdf or .epub file to the reMarkable. EPUBs are typeset for one tablet's screen with an exact paragraph map by default (pass typeset=false to send the raw EPUB).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -154,6 +154,11 @@ TOOLS = [
                 "typeset": {
                     "type": "boolean",
                     "description": "For .epub files: true typesets via Typst sized for the tablet (default when Typst is installed), false uploads the raw .epub untouched.",
+                },
+                "device": {
+                    "type": "string",
+                    "enum": ["paper_pro", "move", "rm2"],
+                    "description": "Which tablet to typeset for (default: the owner's first). Devices share one cloud library, so the file is visible on all of them.",
                 },
                 "tags": {
                     "type": "array",
@@ -367,6 +372,7 @@ def _dispatch(name: str, args: dict) -> dict:
             "title": args.get("title") or "",
             "author": args.get("author") or "",
             "tags": args.get("tags"),
+            "device": args.get("device"),
             "sync_to_vault": bool(args.get("sync_to_vault", False)),
         }
         if "typeset" in args and args["typeset"] is not None:

@@ -109,6 +109,8 @@ def infer_device_from_paper_size(paper_size: tuple[int, int] | None) -> str | No
     w, h = int(paper_size[0]), int(paper_size[1])
     if (w, h) == (1620, 2160) or (h, w) == (1620, 2160):
         return "paper_pro"
+    if (w, h) == (954, 1696) or (h, w) == (954, 1696):
+        return "move"
     if (w, h) == (1404, 1872) or (h, w) == (1404, 1872):
         return "rm2"
     return None

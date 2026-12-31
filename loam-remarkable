@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pr.add_argument("path")
     p_pr.add_argument("--title", default="")
     p_pr.add_argument("--author", default="")
-    p_pr.add_argument("--model", choices=["paper_pro", "rm2"], default=None)
+    p_pr.add_argument("--model", choices=["paper_pro", "move", "rm2"], default=None)
 
     p_up = sub.add_parser("upload", help="Upload a PDF or EPUB (EPUBs are typeset by default)")
     p_up.add_argument("path", help="Vault-relative or absolute path to a .pdf or .epub file")
@@ -110,6 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     p_up.add_argument("--no-typeset", action="store_true", help="Upload raw .epub without typesetting")
     p_up.add_argument("--tag", action="append", default=[])
     p_up.add_argument("--sync-to-vault", action="store_true")
+    p_up.add_argument("--model", choices=["paper_pro", "move", "rm2"], default=None, help="Tablet to typeset for")
 
     p_mk = sub.add_parser("mkdir", help="Create a folder path")
     p_mk.add_argument("path")
@@ -208,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
                 "author": args.author,
                 "tags": args.tag or None,
                 "sync_to_vault": args.sync_to_vault,
+                "device": args.model,
             }
             if args.no_typeset:
                 payload["typeset"] = False

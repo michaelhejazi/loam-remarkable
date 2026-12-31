@@ -384,7 +384,7 @@ class RemarkableCloudClient:
         }
 
     def record_detected_model(self, model: str) -> None:
-        if model not in ("paper_pro", "rm2"):
+        if model not in ("paper_pro", "move", "rm2"):
             return
         with self._auth_lock:
             auth = self.config.load_auth()
@@ -448,6 +448,8 @@ class RemarkableCloudClient:
     @staticmethod
     def _infer_model_from_claims(claims: dict[str, Any]) -> str | None:
         blob = json.dumps(claims).lower()
+        if "chiappa" in blob or "paper pro move" in blob or "paper-pro-move" in blob or "rmppm" in blob:
+            return "move"
         if "ferrari" in blob or "paper pro" in blob or "paper-pro" in blob or "rmpp" in blob:
             return "paper_pro"
         if "remarkable2" in blob or "rm2" in blob:

@@ -7,10 +7,16 @@ const CONNECT_URL = 'https://my.remarkable.com/device/desktop/connect'
 const POLL_MS = 2500
 const STALE_MS = 30000
 
-const MODEL_CHOICES = [
-  { value: 'auto', title: 'Auto (from cloud)', sub: 'Uses the device model from reMarkable when reported, otherwise Paper Pro.' },
-  { value: 'paper_pro', title: 'reMarkable Paper Pro', sub: '11.8″ · 179.5 × 239.3 mm' },
-  { value: 'rm2', title: 'reMarkable 2', sub: '10.3″ · 157.8 × 210.4 mm' },
+const TABLETS = [
+  { id: 'paper_pro', name: 'Paper Pro', sub: '11.8″ color' },
+  { id: 'move', name: 'Paper Pro Move', sub: '7.3″ color' },
+  { id: 'rm2', name: 'reMarkable 2', sub: '10.3″' },
+]
+
+const TEXT_SIZES = [
+  ['small', 'Small text'],
+  ['standard', 'Standard text'],
+  ['large', 'Large text'],
 ]
 
 const INTERVAL_CHOICES = [
@@ -336,7 +342,7 @@ export function activate(loam) {
       ? 'Connect your reMarkable'
       : s.paused_since
         ? `reMarkable sync paused ${fmtPausedDuration(s.paused_since)}`
-        : `Connected · ${s.device_spec?.name || 'reMarkable'}`
+        : `Connected · ${(s.devices || []).map(d => d.short_name).join(' and ') || 'reMarkable'}`
 
     let sub = ''
     if (!s.paired) {
@@ -477,38 +483,54 @@ export function activate(loam) {
     )
   }
 
-  function modelCard(s) {
-    const current = s.settings?.device_model || 'auto'
-    const spec = s.device_spec
-    const detectedNote = s.detected_model
-      ? `Cloud reported ${s.detected_model === 'paper_pro' ? 'reMarkable Paper Pro' : 'reMarkable 2'}.`
-      : 'Choose your tablet so uploaded EPUBs typeset to its exact screen, or leave Auto (defaults to Paper Pro until detected from a synced page).'
+  function tabletsCard(s) {
+    const mine = (s.devices || []).map(d => d.id)
     const typstMissing = s.typst && s.typst.available === false
-    return h('section', { class: 'rm-card', 'aria-label': 'Device model' },
+    const toggle = id => {
+      const next = TABLETS.map(t => t.id).filter(x => (x === id ? !mine.includes(x) : mine.includes(x)))
+      if (next.length) saveSetting('devices', next.join(','))
+    }
+    return h('section', { class: 'rm-card', 'aria-label': 'Your tablets' },
       h('header', { class: 'rm-card-head' },
-        h('h4', { class: 'rm-card-title', text: 'Device model' }),
-        spec ? h('span', { class: 'rm-pill' }, spec.short_name) : null,
+        h('h4', { class: 'rm-card-title', text: 'Your tablets' }),
       ),
-      h('p', { class: 'note', text: detectedNote }),
-      h('div', { class: 'rm-model-grid', role: 'radiogroup', 'aria-label': 'reMarkable device model' },
-        ...MODEL_CHOICES.map(opt => {
-          const active = current === opt.value
-          return h('button', {
-            type: 'button',
-            role: 'radio',
-            'aria-checked': String(active),
-            class: `rm-model-opt${active ? ' on' : ''}`,
-            disabled: Boolean(st.busy.device_model),
-            onclick: () => saveSetting('device_model', opt.value),
-          },
-            h('span', { class: 'rm-model-title', text: opt.title }),
-            h('span', { class: 'rm-model-sub', text: opt.sub }),
+      h('p', { class: 'note', text: 'Each EPUB you send is set for that tablet’s own screen.' }),
+      h('div', { class: 'rm-tablets' },
+        ...TABLETS.map(t => {
+          const on = mine.includes(t.id)
+          const only = on && mine.length === 1
+          const sizeKey = `text_size_${t.id}`
+          const size = s.settings?.[sizeKey] || 'standard'
+          return h('div', { class: `rm-tablet${on ? ' on' : ''}`, key: t.id },
+            h('div', { class: 'rm-tablet-who' },
+              h('div', { class: 'setrow-title', id: `rm-tab-${t.id}`, text: t.name }),
+              h('div', { class: 'setrow-sub', text: t.sub }),
+            ),
+            on ? h('select', {
+              class: 'field-input rm-tablet-size',
+              'aria-label': `Text size on ${t.name}`,
+              value: size,
+              disabled: Boolean(st.busy[sizeKey]),
+              onchange: e => saveSetting(sizeKey, e.currentTarget.value),
+            }, ...TEXT_SIZES.map(([v, lbl]) => h('option', { value: v, text: lbl, selected: v === size }))) : null,
+            h('button', {
+              type: 'button',
+              class: 'schedule-switch',
+              role: 'switch',
+              'aria-checked': String(on),
+              'aria-labelledby': `rm-tab-${t.id}`,
+              disabled: only || Boolean(st.busy.devices),
+              title: only ? 'Turn another tablet on first' : null,
+              onclick: () => toggle(t.id),
+            }, h('span', { 'aria-hidden': 'true' })),
           )
         }),
       ),
-      spec ? h('p', { class: 'note rm-spec-line', text: `Active EPUB layout: ${spec.page_width_mm} × ${spec.page_height_mm} mm (${spec.px_width} × ${spec.px_height} px), ${spec.font_size_pt} pt Libertinus Serif.` }) : null,
+      h('p', { class: 'note rm-spec-line', text: mine.length > 1
+        ? 'Each tablet has its own folder inside Loam. A new text size applies to books you send from now on.'
+        : 'A new text size applies to books you send from now on.' }),
       typstMissing
-        ? h('p', { class: 'note rm-warn-line', role: 'status', text: 'Typst is not available on this server yet. PDFs and raw EPUBs still upload cleanly; install Typst or rebuild the plugin’s uv environment to enable device-sized EPUB typesetting.' })
+        ? h('p', { class: 'note rm-warn-line', role: 'status', text: 'Typst is not available on this server yet. PDFs and raw EPUBs still upload cleanly; install Typst or rebuild the plugin’s uv environment to set EPUBs for your screen.' })
         : null,
     )
   }
@@ -780,7 +802,7 @@ export function activate(loam) {
       hero(s),
       st.error ? h('p', { class: 'rm-said rm-said-bad', role: 'alert', text: st.error }) : null,
       pairingCard(s),
-      modelCard(s),
+      tabletsCard(s),
       foldersCard(s),
       syncChoicesCard(s),
       folderMirrorCard(s),

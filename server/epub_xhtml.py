@@ -404,10 +404,39 @@ class RichBlock:
     figure_alt: str = ""
     figure_caption: str = ""
     figure_caption_node: Tag | None = None
+    figure_more_paths: list[str] = field(default_factory=list)  # further images sharing one <figure>
     table_data: TableData | None = None
 
 
 # -------- Normalized plain-text extraction (for 1:1 para_id alignment) --------
+
+_INLINE_TAGS = frozenset({
+    "a", "abbr", "b", "bdi", "bdo", "big", "br", "cite", "code", "del", "dfn", "em", "font", "i", "ins", "kbd",
+    "math", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "tt", "u", "var",
+})
+
+
+def _wrap_loose_text(node: Tag) -> None:
+    """Give bare text beside block children (`<li>Tools<ul>…`) its own `<p>`, so no words are lost."""
+    run: list[Any] = []
+
+    def flush() -> None:
+        if any(type(c) is NavigableString and _norm_ws(str(c)) for c in run):
+            p = Tag(name="p")
+            run[0].insert_before(p)
+            for c in run:
+                p.append(c.extract())
+        run.clear()
+
+    for ch in list(node.children):
+        if type(ch) is NavigableString or (
+            isinstance(ch, Tag) and (ch.name or "").lower() in _INLINE_TAGS and not ch.find(list(_BLOCK_TAGS | {"img"}))
+        ):
+            run.append(ch)
+        else:
+            flush()
+    flush()
+
 
 def _is_noteref_element(el: Tag) -> bool:
     epub_type = str(el.get("epub:type") or el.get("type") or "").lower()
@@ -990,9 +1019,11 @@ class EpubRichSource:
             img_zip, _ = _resolve_zip_path(doc_dir, src) if src else ("", "")
             if img_zip and self.cover_image_path and img_zip == self.cover_image_path:
                 return None
-            if _DECORATIVE_NAME_RE.search(posixpath.basename(img_zip or src) + " " + alt) and not explicit_caption:
+            # A described picture ("a bar across the cove", "line chart of…") is content, not ornament
+            hint = posixpath.basename(img_zip or src) + (" " + alt if len(alt.split()) == 1 else "")
+            if _DECORATIVE_NAME_RE.search(hint) and not explicit_caption:
                 # Check if it's a decorative divider/ornament image
-                if re.search(r"(?:ornament|divider|flourish|dingbat|star|bar|line)", posixpath.basename(img_zip or src) + " " + alt, re.I):
+                if re.search(r"(?:ornament|divider|flourish|dingbat|star|bar|line)", hint, re.I):
                     return RichBlock(
                         kind="break",
                         node=None,
@@ -1317,6 +1348,7 @@ class EpubRichSource:
 
         def walk(node: Tag, ctx: dict[str, Any]) -> None:
             nonlocal pending_ids
+            _wrap_loose_text(node)
             for child in node.children:
                 if isinstance(child, NavigableString):
                     continue
@@ -1356,6 +1388,10 @@ class EpubRichSource:
                         for aid in _collect_ids(child):
                             if aid not in fig.ids:
                                 fig.ids.append(aid)
+                        for im in child.find_all("img")[1:]:
+                            more = inspect_img(im, cap_text or "figure")
+                            if more and more.figure_zip_path:
+                                fig.figure_more_paths.append(more.figure_zip_path)
                         blocks.append(fig)
                     elif cap_text:
                         blocks.append(classify_block(cap_tag or child, "paragraph", ctx, cap_text))

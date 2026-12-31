@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -315,6 +315,38 @@ def _run_typst(
         )
     raise RuntimeError(f"Typst {stage} failed ({proc.returncode}): {output[:800]}")
 
+# Typst 0.14 can crash while writing a PDF's accessibility tags, depending on where links
+# fall around page breaks ("expected link ancestor in logical tree").
+_TYPST_LINK_BUG_RE = re.compile(r"internal error: expected link ancestor", re.IGNORECASE)
+
+
+def _compile_typst(prefix: list[str], backend: str, typ_file: Path, out_pdf: Path) -> None:
+    """Compile `typ_file`, getting round Typst's link crash at the least cost: without the
+    tags (the command line only), then with other line breaks, and last without links.
+    `typ_file` is left as the version that compiled, so page places are read from it."""
+    src = typ_file.read_text(encoding="utf-8")
+    attempts = [(src, [])]
+    if backend == "cli":
+        attempts.append((src, ["--no-pdf-tags"]))
+    attempts.append((src.replace("hyphenate: true", "hyphenate: false", 1), []))
+    attempts.append((f"#show link: it => it.body\n{src}", []))
+    first: RuntimeError | None = None
+    for text, flags in attempts:
+        typ_file.write_text(text, encoding="utf-8")
+        try:
+            _run_typst(
+                [*prefix, "compile", "--format", "pdf", *flags, "--root", str(typ_file.parent), str(typ_file), str(out_pdf)],
+                stage="compile",
+            )
+            return
+        except RuntimeError as exc:
+            if first is None:
+                if not _TYPST_LINK_BUG_RE.search(str(exc)):
+                    raise
+                first = exc
+    raise first
+
+
 _WORD_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _PLACEHOLDER_CAPTION_RE = re.compile(r"\[(figure|table)[^\]]*\]", re.IGNORECASE)
 _COVER_TITLE_RE = re.compile(r"^cover(?:\s+page|\s+image)?$", re.IGNORECASE)
@@ -383,6 +415,48 @@ def _short_header(text: str, max_len: int = 44) -> str:
             cut = trimmed
     cut = cut.rstrip(" :;,-–—")
     return (cut or s[: max_len - 1].rstrip()) + "…"
+
+
+_CLS_HEADING_TOKEN_RE = re.compile(r"^h([1-6])$", re.IGNORECASE)
+_CLS_CHAPTER_TITLE_RE = re.compile(r"chapter[-_ ]?title", re.IGNORECASE)
+_CLS_CAPTION_RE = re.compile(r"(?:^|[\s_-])(?:fig(?:ure)?[-_]?)?caption", re.IGNORECASE)
+
+
+_CHAPTER_NUMBER_TEXT_RE = re.compile(
+    r"^(?:chapter\s+)?(?:\d{1,3}|[ivxlc]{1,7}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:[- ]\w+)?)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _promote_styled_headings(aligned: list["_AlignedBlock"], ch_title: str) -> None:
+    """Recognize headings a publisher marked only by class name (`<p class="H1">`) or by repeating
+    the chapter's own title as its first line, so they are set as headings instead of body text."""
+    visible = [ab.block for ab in aligned if not ab.block.is_visual_only]
+    if (
+        len(visible) > 1
+        and visible[0].kind == "paragraph"
+        and visible[1].kind == "heading"
+        and _CHAPTER_NUMBER_TEXT_RE.match((visible[0].match_text or "").strip())
+    ):
+        visible[0].kind, visible[0].heading_level, visible[0].heading_role = "heading", 1, "chapter_number"
+        visible[0].align = visible[1].align
+    first = True
+    for ab in aligned:
+        blk = ab.block
+        if blk.is_visual_only:
+            continue
+        text = (blk.match_text or "").strip()
+        if blk.kind == "paragraph" and text and len(text) <= 160 and not blk.in_box:
+            tok = next((m for m in map(_CLS_HEADING_TOKEN_RE.match, blk.css_classes.split()) if m), None)
+            is_title = first and (
+                _norm_compact(text) == _norm_compact(ch_title) or _CLS_CHAPTER_TITLE_RE.search(blk.css_classes)
+            )
+            if is_title:
+                blk.kind, blk.heading_level = "heading", 1
+            elif tok:
+                blk.kind, blk.heading_level = "heading", min(6, int(tok.group(1)) + 1)
+        first = False
 
 
 def _is_duplicate_chapter_heading(para: dict[str, Any], chapter_title: str) -> bool:
@@ -572,6 +646,51 @@ class _InlineState:
     preserve_breaks: bool = False
 
 
+_MATH_SPECIAL = set('()[]{},;:/_^&#$"\\\'|!.*`~@')
+
+
+def _mathml_to_typst(node: Any) -> str:
+    """Convert presentation MathML into Typst math. Every token is escaped or quoted, so it always compiles."""
+    if not isinstance(node, Tag):
+        t = _norm_ws(str(node))
+        return _typst_str(t) if t else ""
+    name = (node.name or "").lower().split(":")[-1]
+    if name in ("annotation", "annotation-xml", "mspace", "mphantom"):
+        return ""
+    if name in ("mi", "mn", "mo", "mtext", "ms"):
+        t = _norm_ws(node.get_text("", strip=False))
+        if not t:
+            return ""
+        if name == "mo" and len(t) == 1:
+            return "\\" + t if t in _MATH_SPECIAL else t
+        if name == "mi" and len(t) == 1 and t.isalpha():
+            return t
+        return f"upright({_typst_str(t)})" if name == "mi" else _typst_str(t)
+    kids = [c for c in node.children if isinstance(c, Tag)]
+    if not kids:
+        return _mathml_to_typst(NavigableString(node.get_text(" ", strip=True)))
+    if name == "mtable":
+        rows = [[_mathml_to_typst(td) or '""' for td in tr.children if isinstance(td, Tag)] for tr in kids]
+        return "mat(delim: #none, " + "; ".join(", ".join(r) for r in rows if r) + ")"
+    parts = [_mathml_to_typst(c) or '""' for c in kids]
+    if name == "mfrac" and len(parts) == 2:
+        return f"frac({parts[0]}, {parts[1]})"
+    if name == "msqrt":
+        return f"sqrt({' '.join(parts)})"
+    if name == "mroot" and len(parts) == 2:
+        return f"root({parts[1]}, {parts[0]})"
+    if name in ("msup", "msub", "msubsup") and len(parts) >= 2:
+        args = f"t: {parts[1]}" if name == "msup" else f"b: {parts[1]}" + (f", t: {parts[2]}" if len(parts) > 2 else "")
+        return f"attach({parts[0]}, {args})"
+    if name in ("mover", "munder", "munderover") and len(parts) >= 2:
+        args = f"t: {parts[1]}" if name == "mover" else f"b: {parts[1]}" + (f", t: {parts[2]}" if len(parts) > 2 else "")
+        return f"attach(limits({parts[0]}), {args})"
+    if name == "mfenced":
+        op, cl = str(node.get("open") or "("), str(node.get("close") or ")")
+        return f"{_typst_str(op)} {' '.join(parts)} {_typst_str(cl)}"
+    return " ".join(parts)
+
+
 def _render_inline_children(
     node: Tag,
     *,
@@ -596,6 +715,10 @@ def _render_inline_children(
         tname = (ch.name or "").lower()
         if tname in ("script", "style", "img", "svg"):
             return ""
+
+        if tname == "math":
+            expr = _mathml_to_typst(ch)
+            return f"$ {expr} $" if expr and ch.get("display") == "block" else (f"${expr}$" if expr else "")
 
         css = sheet.compute(ch)
         if css.get("display", "").strip().lower() == "none":
@@ -651,7 +774,10 @@ def _render_inline_children(
         want_sc = st.smallcaps or ("small-caps" in fvar) or bool(_CLS_SMALLCAPS_RE.search(cls_str))
         want_sup = st.sup or tname == "sup" or valign in ("super", "top")
         want_sub = st.sub or tname == "sub" or valign == "sub"
-        want_mono = st.mono or tname in ("code", "tt", "kbd", "samp") or "monospace" in ffam
+        # Some publishers wrap ordinary sans-serif text in <samp>: a declared family wins over the tag
+        want_mono = st.mono or "monospace" in ffam or "courier" in ffam or (
+            tname in ("code", "tt", "kbd", "samp") and not ffam
+        )
         want_ul = st.underline or tname == "u" or "underline" in tdec
         want_strike = st.strike or tname in ("s", "del", "strike") or "line-through" in tdec
         is_dropcap = bool(_CLS_DROPCAP_RE.search(cls_str)) and len(_norm_ws(ch.get_text("", strip=False))) <= 2
@@ -964,14 +1090,14 @@ def _render_structured_heading_inner(
     pieces.append(f"#set align({h_align}); ")
     for idx_s, (seg_role, seg_markup, seg_anc, seg_it) in enumerate(classified):
         if seg_role == "chapter_number":
-            below = "2.2mm" if idx_s + 1 < len(classified) else "0pt"
+            below = "calc.max(2.2*mmu, 2mm)" if idx_s + 1 < len(classified) else "0pt"
             pieces.append(
                 f'#block(width: 100%, above: 0pt, below: {below})[{seg_anc}'
                 f'#text(size: {round(spec.font_size_pt * 0.92, 2)}pt, weight: "regular", tracking: 0.14em, fill: luma(85))'
                 f'[#smallcaps(all: true)[{seg_markup}]]]'
             )
         elif seg_role == "subtitle":
-            above = "2.0mm" if idx_s > 0 else "0pt"
+            above = "calc.max(2.0*mmu, 2mm)" if idx_s > 0 else "0pt"
             sub_size = round(max(spec.font_size_pt + 0.5, main_size_pt * 0.74), 2)
             it_attr = ', style: "italic"' if seg_it else ""
             pieces.append(
@@ -979,7 +1105,7 @@ def _render_structured_heading_inner(
                 f'#text(size: {sub_size}pt, weight: "regular", fill: luma(58){it_attr}, hyphenate: false)[{seg_markup}]]'
             )
         else:
-            above = "1.6mm" if (idx_s > 0 and classified[idx_s - 1][0] != "chapter_number") else "0pt"
+            above = "calc.max(1.6*mmu, 1.6mm)" if (idx_s > 0 and classified[idx_s - 1][0] != "chapter_number") else "0pt"
             it_attr = ', style: "italic"' if seg_it else ""
             pieces.append(
                 f'#block(width: 100%, above: {above}, below: 0pt)[{seg_anc}'
@@ -1051,6 +1177,22 @@ def _prepare_cover_image(epub_src: EpubRichSource, work_dir: Path | None) -> str
         return None
 
 
+def _image_size(path: Path) -> tuple[float, float] | None:
+    try:
+        if path.suffix.lower() == ".svg":
+            doc = pymupdf.open(str(path))
+            try:
+                w, h = doc[0].rect.width, doc[0].rect.height
+            finally:
+                doc.close()
+        else:
+            pix = pymupdf.Pixmap(str(path))
+            w, h = pix.width, pix.height
+        return (float(w), float(h)) if w > 0 and h > 0 else None
+    except Exception:
+        return None
+
+
 def _prepare_figure_image(
     *,
     fig_dict: dict[str, Any],
@@ -1086,7 +1228,13 @@ def _prepare_figure_image(
                 link_dst.write_bytes(cand_path.read_bytes())
     elif rich_block is not None and rich_block.figure_zip_path and epub_src is not None:
         raw = epub_src.extract_image_bytes(rich_block.figure_zip_path)
-        if raw:
+        if raw and rich_block.figure_zip_path.lower().endswith(".svg"):
+            link_name = hashlib.sha256(rich_block.figure_zip_path.encode()).hexdigest()[:12] + ".svg"
+            link_dst = fig_sub / link_name
+            link_dst.write_bytes(raw)
+            if _image_size(link_dst) is None:  # unreadable drawing: leave its caption, never break the book
+                return None
+        elif raw:
             try:
                 with Image.open(io.BytesIO(raw)) as img:
                     if img.mode not in ("RGB", "RGBA"):
@@ -1104,13 +1252,10 @@ def _prepare_figure_image(
         return None
 
     # Compute exact width in Python so height stays <= 85mm (Typst 0.14 has no max-height)
-    fig_w = round(spec.text_width_mm * 0.88, 2)
-    try:
-        pix = pymupdf.Pixmap(str(link_dst))
-        if pix.width and pix.height and fig_w * pix.height / pix.width > 85.0:
-            fig_w = round(85.0 * pix.width / pix.height, 2)
-    except Exception:
-        pass
+    fig_w = round(spec.text_width_mm * spec.figure_width_frac, 2)
+    size = _image_size(link_dst)
+    if size and fig_w * size[1] / size[0] > spec.figure_max_height_mm:
+        fig_w = round(spec.figure_max_height_mm * size[0] / size[1], 2)
     return f'#image("figs/{link_name}", width: {fig_w}mm)'
 
 
@@ -1178,9 +1323,9 @@ def _render_table_typst(
 
     # 1-column single-cell/multi-paragraph layout table -> refined framed book callout box!
     if tdata.col_count == 1 and not tdata.header_rows:
-        lines.append("#v(3mm)")
+        lines.append("#v(3*mmu)")
         lines.append(
-            "#block(width: 100%, inset: (x: 4.5mm, y: 3mm), "
+            "#block(width: 100%, inset: (x: 4.5*mmu, y: 3*mmu), "
             "stroke: (top: 0.7pt + luma(145), bottom: 0.7pt + luma(145)), fill: luma(249))["
         )
         lines.append(f"  #set text(size: {round(spec.font_size_pt * 0.92, 2)}pt)")
@@ -1209,14 +1354,14 @@ def _render_table_typst(
                         lines.append("")
         lines.append(f"  {end_markers}")
         lines.append("]")
-        lines.append("#v(3mm)")
+        lines.append("#v(3*mmu)")
         return lines
 
     # Multi-column table -> clean booktabs Typst `#table(...)`
     ncols = max(1, min(tdata.col_count, 10))
     tbl_font = round(spec.font_size_pt * (0.86 if ncols <= 4 else (0.78 if ncols <= 6 else 0.70)), 2)
 
-    lines.append("#v(1.2mm)" if has_preceding_caption else "#v(3mm)")
+    lines.append("#v(1.2*mmu)" if has_preceding_caption else "#v(3*mmu)")
     lines.append(start_markers)
     if tdata.caption_node is not None and tdata.caption_text:
         cap_r = _render_inline_children(
@@ -1227,16 +1372,33 @@ def _render_table_typst(
                 f'#block(sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                 f'#text(size: {round(spec.font_size_pt * 0.88, 2)}pt, weight: "semibold")[{cap_r}]]'
             )
-            lines.append("#v(1.2mm)")
+            lines.append("#v(1.2*mmu)")
 
-    cols_expr = "(" + ", ".join(["1fr"] * ncols) + ")"
+    # Share the width by what each column holds, so a column of short numbers never squeezes one of prose
+    weights = [6] * ncols
+    for row in all_rows:
+        if len(row) == ncols and all(c.colspan <= 1 for c in row):
+            for i, c in enumerate(row):
+                txt = _norm_ws(c.node.get_text(" ", strip=True))
+                longest = max((len(w) for w in txt.split()), default=0)
+                weights[i] = max(weights[i], min(longest + 4, 18), min(len(txt), 30))
+    # On a small page a column of years or numbers takes just the room it needs, header included
+    widest = [0] * ncols
+    for row in all_rows:
+        if len(row) == ncols:
+            for i, c in enumerate(row):
+                widest[i] = max(widest[i], len(_norm_ws(c.node.get_text(" ", strip=True))))
+    snug = [spec.text_width_mm < 100 and 0 < w <= 9 for w in widest]
+    if all(snug) or sum(snug) > 4:
+        snug = [False] * ncols
+    cols_expr = "(" + ", ".join("auto" if snug[i] else f"{w}fr" for i, w in enumerate(weights)) + ("," if ncols == 1 else "") + ")"
     lines.append(f"#block(width: 100%)[")
     lines.append(f"  #set text(size: {tbl_font}pt)")
     lines.append("  #set par(justify: false, first-line-indent: 0pt, leading: 0.55em)")
     lines.append(f"  #table(")
     lines.append(f"    columns: {cols_expr},")
     lines.append("    stroke: none,")
-    lines.append("    inset: (x: 2.2mm, y: 1.7mm),")
+    lines.append("    inset: (x: 2.2*mmu, y: 1.7*mmu),")
     lines.append("    table.hline(stroke: 0.8pt + luma(70)),")
 
     def emit_rows(rows: list[list[Any]], *, is_hdr: bool) -> list[str]:
@@ -1303,7 +1465,7 @@ def _render_table_typst(
     lines.append("  )")
     lines.append(f"  {end_markers}")
     lines.append("]")
-    lines.append("#v(3mm)")
+    lines.append("#v(3*mmu)")
     return lines
 
 
@@ -1332,7 +1494,7 @@ def _build_typst_document(
     epub_path: Path | None = None,
 ) -> tuple[str, list[_TocPlanItem]]:
     """Build complete Typst source and resolved nested TOC plan for PyMuPDF bookmark writing."""
-    short_title = _short_header(title, 36)
+    short_title = _short_header(title, 36 if spec.text_width_mm >= 100 else 24)
     chapters = book_map.get("chapters") or []
     ch_by_idx = {int(c["index"]): c for c in chapters}
     paragraphs = book_map.get("paragraphs") or []
@@ -1536,12 +1698,13 @@ def _build_typst_document_inner(
     # ---- PASS 2: Emit Typst document ----
     lines: list[str] = [
         f"// Generated by Loam reMarkable Typesetter v{TYPESETTER_VERSION} for {spec.name}",
+        f"#let mmu = {spec.unit_mm}mm",
         "#set page(",
         f"  width: {spec.page_width_mm}mm,",
         f"  height: {spec.page_height_mm}mm,",
         f"  margin: (left: {spec.margin_left_mm}mm, right: {spec.margin_right_mm}mm, top: {spec.margin_top_mm}mm, bottom: {spec.margin_bottom_mm}mm),",
-        "  header-ascent: 5.5mm,",
-        "  footer-descent: 5.5mm,",
+        "  header-ascent: 5.5*mmu,",
+        "  footer-descent: 5.5*mmu,",
         "  header: context {",
         "    let cur_pg = here().page()",
         "    let no_hdr = query(<loam_no_hdr>).filter(el => el.location().page() == cur_pg)",
@@ -1606,13 +1769,13 @@ def _build_typst_document_inner(
         lines.append('#metadata("Contents") <loam_ch>')
         lines.append("#metadata(true) <loam_no_hdr>")
         lines.append(emit_anchor_and_tmarks("__contents__", "", force=True))
-        lines.append("#v(10mm)")
+        lines.append("#v(10*mmu)")
         lines.append("#block(sticky: true, breakable: false)[")
         lines.append("  #set par(justify: false, first-line-indent: 0pt)")
         lines.append(f'  #text(size: {spec.heading_size_pt}pt, weight: "semibold", hyphenate: false)[Contents]')
-        lines.append("  #v(2.5mm)")
-        lines.append("  #line(length: 16mm, stroke: 0.6pt + luma(165))")
-        lines.append("  #v(5mm)")
+        lines.append("  #v(2.5*mmu)")
+        lines.append("  #line(length: 16*mmu, stroke: 0.6pt + luma(165))")
+        lines.append("  #v(5*mmu)")
         lines.append("]")
 
         # Emit `#pmark` for any paragraphs in an existing EPUB Contents chapter so map coverage stays 100%
@@ -1627,10 +1790,10 @@ def _build_typst_document_inner(
             lvl = max(1, min(item.level, 4))
             indent_mm = 0.0 if lvl == 1 else (5.5 if lvl == 2 else (10.5 if lvl == 3 else 14.5))
             if lvl == 1 and item.has_children:
-                lines.append("#v(3.4mm)")
+                lines.append("#v(3.4*mmu)")
                 t_style = f'size: {round(toc_font_base * 0.96, 2)}pt, weight: "semibold", fill: luma(28)'
             elif lvl == 1:
-                lines.append("#v(3.0mm)" if prev_toc_lvl > 1 else "#v(0.8mm)")
+                lines.append("#v(3.0*mmu)" if prev_toc_lvl > 1 else "#v(0.8*mmu)")
                 t_style = f'size: {toc_font_base}pt, fill: luma(28)'
             elif lvl == 2:
                 t_style = f'size: {round(toc_font_base * 0.96, 2)}pt, fill: luma(38)'
@@ -1644,14 +1807,14 @@ def _build_typst_document_inner(
                 entry_content = (
                     f'#link(<{lbl}>)['
                     f'#text({t_style})[{esc_title}]'
-                    f'#h(2.5mm)#box(width: 1fr, repeat[#text(size: 8.5pt, fill: luma(170))[#h(2.2pt).#h(2.2pt)]])#h(2.5mm)'
+                    f'#h(2.5*mmu)#box(width: 1fr, repeat[#text(size: 8.5pt, fill: luma(170))[#h(2.2pt).#h(2.2pt)]])#h(2.5*mmu)'
                     f'#text(size: {round(toc_font_base * 0.90, 2)}pt, fill: luma(90))[#context str(counter(page).at(<{lbl}>).first())]'
                     f']'
                 )
             else:
                 entry_content = f"#text({t_style})[{esc_title}]"
             lines.append(
-                f"#block(width: 100%, inset: (left: {indent_mm}mm, y: 0.7mm), spacing: 0.15em)["
+                f"#block(width: 100%, inset: (left: {indent_mm}*mmu, y: 0.7*mmu), spacing: 0.15em)["
                 f"#set par(justify: false, first-line-indent: 0pt); {entry_content}]"
             )
 
@@ -1678,18 +1841,18 @@ def _build_typst_document_inner(
         lines.append("  " + emit_anchor_and_tmarks("__cover__", "", force=True))
         if cover_cparas:
             lines.append("  " + emit_para_markers(cover_cparas, "start") + emit_para_markers(cover_cparas, "end"))
-        lines.append("  #v(36mm)")
+        lines.append("  #v(36*mmu)")
         lines.append("  #block(width: 100%)[")
         lines.append("    #set par(justify: false, first-line-indent: 0pt)")
         lines.append("    #set align(center)")
         lines.append(f'    #text(size: {spec.heading_size_pt + 5.5}pt, weight: "semibold", tracking: -0.01em)[{_typst_escape(title)}]')
         if subtitle:
-            lines.append("    #v(4mm)")
+            lines.append("    #v(4*mmu)")
             lines.append(f'    #text(size: {spec.font_size_pt + 1.5}pt, style: "italic", fill: luma(68))[{_typst_escape(subtitle)}]')
         if author:
-            lines.append("    #v(10mm)")
-            lines.append("    #line(length: 22mm, stroke: 0.7pt + luma(145))")
-            lines.append("    #v(6mm)")
+            lines.append("    #v(10*mmu)")
+            lines.append("    #line(length: 22*mmu, stroke: 0.7pt + luma(145))")
+            lines.append("    #v(6*mmu)")
             lines.append(f'    #text(size: {spec.font_size_pt + 1.0}pt, fill: luma(52))[{_typst_escape(author)}]')
         lines.append("  ]")
         lines.append("]")
@@ -1712,24 +1875,24 @@ def _build_typst_document_inner(
         end_m = f'#pmark({_typst_str(pid)}, {pidx}, {ci}, "end");'
 
         if kind == "heading":
-            lines.append("#v(4.5mm)")
+            lines.append("#v(4.5*mmu)")
             lines.append(
                 f'#block(sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                 f'{start_m}#text(size: {spec.font_size_pt + 2.0}pt, weight: "semibold", hyphenate: false)[{_typst_escape(text)}]{end_m}]'
             )
-            lines.append("#v(1.5mm)")
+            lines.append("#v(1.5*mmu)")
         elif kind in ("quote", "blockquote"):
-            lines.append("#v(2.5mm)")
+            lines.append("#v(2.5*mmu)")
             lines.append(
-                f'#block(inset: (left: 7.5mm, right: 5mm, y: 1.5mm))['
+                f'#block(inset: (left: 7.5*mmu, right: 5*mmu, y: 1.5*mmu))['
                 f'#set par(first-line-indent: 0pt); #set text(size: {round(spec.font_size_pt * 0.94, 2)}pt, fill: luma(36)); '
                 f'{start_m}{_typst_escape(text)}{end_m}]'
             )
-            lines.append("#v(2.5mm)")
+            lines.append("#v(2.5*mmu)")
         elif kind == "list_item":
             lines.append(
-                f'#block(inset: (left: 6mm), spacing: 0.35em)[#set par(first-line-indent: 0pt, hanging-indent: 0pt); '
-                f'{start_m}#h(-4mm);#box(width: 4mm)[•];{_typst_escape(text)}{end_m}]'
+                f'#block(inset: (left: 6*mmu), spacing: 0.35em)[#set par(first-line-indent: 0pt, hanging-indent: 0pt); '
+                f'{start_m}#h(-4*mmu);#box(width: 4*mmu)[•];{_typst_escape(text)}{end_m}]'
             )
         elif kind == "figure":
             fig = p.get("figure") or {}
@@ -1740,13 +1903,13 @@ def _build_typst_document_inner(
             cap_clean = _PLACEHOLDER_CAPTION_RE.sub("", cap or "").strip()
             if img_expr and cap_clean.lower() in ("", "image", "figure", "img", "picture", "photo"):
                 cap = ""
-            lines.append("#v(2.5mm)")
-            lines.append("#block(width: 100%, breakable: false, inset: (y: 2mm))[")
+            lines.append("#v(2.5*mmu)")
+            lines.append("#block(width: 100%, breakable: false, inset: (y: 2*mmu))[")
             lines.append(f"  {start_m}")
             if img_expr:
                 lines.append(f"  #align(center)[{img_expr}]")
                 if cap:
-                    lines.append("  #v(1.5mm)")
+                    lines.append("  #v(1.5*mmu)")
             if cap:
                 lines.append(
                     f'  #set par(justify: false, first-line-indent: 0pt); '
@@ -1755,23 +1918,23 @@ def _build_typst_document_inner(
             else:
                 lines.append(f"  {end_m}")
             lines.append("]")
-            lines.append("#v(2.5mm)")
+            lines.append("#v(2.5*mmu)")
         elif kind == "table":
             tbl = p.get("table") or {}
             raw_tbl = str(tbl.get("raw_text") or "").strip()
             cap = str(tbl.get("caption") or "").strip()
-            lines.append("#v(2.5mm)")
-            lines.append("#block(width: 100%, inset: (y: 2mm))[")
+            lines.append("#v(2.5*mmu)")
+            lines.append("#block(width: 100%, inset: (y: 2*mmu))[")
             lines.append(f"  {start_m}")
             if cap:
-                lines.append(f'  #text(size: {round(spec.font_size_pt * 0.9, 2)}pt, weight: "semibold")[{_typst_escape(cap)}]#v(1mm)')
+                lines.append(f'  #text(size: {round(spec.font_size_pt * 0.9, 2)}pt, weight: "semibold")[{_typst_escape(cap)}]#v(1*mmu)')
             if raw_tbl:
                 rows = [r.split(" | ") for r in raw_tbl.splitlines() if r.strip()]
                 ncols = max((len(r) for r in rows), default=1)
                 cols_expr = "(" + ", ".join(["1fr"] * ncols) + ")"
                 lines.append(f"  #set text(size: {round(spec.font_size_pt * 0.85, 2)}pt)")
                 lines.append("  #set par(justify: false, first-line-indent: 0pt)")
-                lines.append(f"  #table(columns: {cols_expr}, stroke: none, inset: (x: 2mm, y: 1.5mm), table.hline(stroke: 0.7pt + luma(80)),")
+                lines.append(f"  #table(columns: {cols_expr}, stroke: none, inset: (x: 2*mmu, y: 1.5*mmu), table.hline(stroke: 0.7pt + luma(80)),")
                 for r in rows:
                     padded = r + [""] * (ncols - len(r))
                     lines.append("    " + ", ".join(f"[{_typst_escape(c)}]" for c in padded) + ",")
@@ -1780,7 +1943,7 @@ def _build_typst_document_inner(
                 lines.append(f"  {_typst_escape(text)}")
             lines.append(f"  {end_m}")
             lines.append("]")
-            lines.append("#v(2.5mm)")
+            lines.append("#v(2.5*mmu)")
         else:
             if no_indent:
                 lines.append(f"#par(first-line-indent: 0pt)[{start_m}{_typst_escape(text)}{end_m}]")
@@ -1795,7 +1958,7 @@ def _build_typst_document_inner(
         dp = cd["doc_path"]
         ch_title = cd["title"]
         is_synthetic_title = bool(re.match(r"^Section\s+\d+$", ch_title))
-        hdr_max = 44 if spec.text_width_mm >= 130 else 36
+        hdr_max = 44 if spec.text_width_mm >= 130 else (36 if spec.text_width_mm >= 100 else 24)
         short_ch = "" if is_synthetic_title else _short_header(ch_title, hdr_max)
         aligned: list[_AlignedBlock] = cd["aligned"]
         leftover: list[dict[str, Any]] = cd["leftover"]
@@ -1803,6 +1966,8 @@ def _build_typst_document_inner(
 
         if role == "cover":
             continue
+        if role == "chapter":
+            _promote_styled_headings(aligned, ch_title)
 
         if role == "contents":
             in_footnote_group = False
@@ -1822,18 +1987,18 @@ def _build_typst_document_inner(
                 lines.append("#pagebreak(weak: true)")
                 lines.append('#metadata("Footnotes") <loam_ch>')
                 lines.append("#metadata(true) <loam_no_hdr>")
-                lines.append("#v(10mm)")
+                lines.append("#v(10*mmu)")
                 lines.append("#block(sticky: true, breakable: false)[")
                 lines.append("  #set par(justify: false, first-line-indent: 0pt)")
                 lines.append(f'  #text(size: {spec.heading_size_pt}pt, weight: "semibold", hyphenate: false)[Footnotes]')
-                lines.append("  #v(2.5mm)")
-                lines.append("  #line(length: 16mm, stroke: 0.6pt + luma(165))")
-                lines.append("  #v(5mm)")
+                lines.append("  #v(2.5*mmu)")
+                lines.append("  #line(length: 16*mmu, stroke: 0.6pt + luma(165))")
+                lines.append("  #v(5*mmu)")
                 lines.append("]")
             else:
-                lines.append("#v(2.5mm)")
+                lines.append("#v(2.5*mmu)")
                 lines.append("#line(length: 18%, stroke: 0.4pt + luma(200))")
-                lines.append("#v(2.5mm)")
+                lines.append("#v(2.5*mmu)")
             doc_anc = emit_anchor_and_tmarks(dp, "", force=True)
             for did in cd["doc_ids"]:
                 doc_anc += emit_anchor_and_tmarks(dp, did)
@@ -1854,31 +2019,31 @@ def _build_typst_document_inner(
 
             # Page-role opening drop & optional synthetic chapter heading
             if role == "title_page":
-                lines.append("#v(24mm)")
+                lines.append("#v(24*mmu)")
             elif role == "halftitle":
-                lines.append("#v(46mm)")
+                lines.append("#v(46*mmu)")
             elif role == "dedication":
-                lines.append("#v(52mm)")
+                lines.append("#v(52*mmu)")
             elif role == "epigraph_page":
-                lines.append("#v(46mm)")
+                lines.append("#v(46*mmu)")
             elif role == "part":
-                lines.append("#v(44mm)")
+                lines.append("#v(44*mmu)")
             elif role == "copyright":
-                lines.append("#v(6mm)")
+                lines.append("#v(6*mmu)")
             else:
                 # Normal chapter: check whether the XHTML already starts with its own heading
                 first_non_vis = [ab.block for ab in aligned if not ab.block.is_visual_only][:2]
                 xhtml_has_opener_heading = any(b.kind == "heading" for b in first_non_vis)
                 if xhtml_has_opener_heading or is_synthetic_title:
-                    lines.append("#v(11mm)")
+                    lines.append("#v(11*mmu)")
                 else:
-                    lines.append("#v(11mm)")
+                    lines.append("#v(11*mmu)")
                     lines.append("#block(sticky: true, breakable: false)[")
                     lines.append("  #set par(justify: false, first-line-indent: 0pt)")
                     lines.append(f'  #text(size: {spec.heading_size_pt}pt, weight: "semibold", hyphenate: false)[{_typst_escape(ch_title)}]')
-                    lines.append("  #v(2.5mm)")
-                    lines.append("  #line(length: 16mm, stroke: 0.6pt + luma(165))")
-                    lines.append("  #v(5mm)")
+                    lines.append("  #v(2.5*mmu)")
+                    lines.append("  #line(length: 16*mmu, stroke: 0.6pt + luma(165))")
+                    lines.append("  #v(5*mmu)")
                     lines.append("]")
 
         # ---- Emit chapter body ----
@@ -1920,21 +2085,21 @@ def _build_typst_document_inner(
             if blk.kind == "break":
                 if blk.is_ornament:
                     orn = _typst_escape(blk.ornament_text) if blk.ornament_text and blk.ornament_text not in ("*", "***", "* * *") else "∗ ∗ ∗"
-                    lines.append("#v(3.5mm)")
+                    lines.append("#v(3.5*mmu)")
                     lines.append(
                         f"#block(width: 100%, breakable: false)[{blk_anc}{start_m}"
                         f'#align(center)[#text(size: 9.5pt, fill: luma(105), tracking: 0.32em)[{orn}]]{end_m}]'
                     )
-                    lines.append("#v(3.5mm)")
+                    lines.append("#v(3.5*mmu)")
                 elif blk.ornament_text == "rule":
-                    lines.append("#v(3.5mm)")
+                    lines.append("#v(3.5*mmu)")
                     lines.append(
                         f"#block(width: 100%, breakable: false)[{blk_anc}{start_m}"
                         f"#line(length: 24%, stroke: 0.45pt + luma(165)){end_m}]"
                     )
-                    lines.append("#v(1.8mm)")
+                    lines.append("#v(1.8*mmu)")
                 else:
-                    lines.append(f"{blk_anc}{start_m}{end_m}#v(5mm)")
+                    lines.append(f"{blk_anc}{start_m}{end_m}#v(5*mmu)")
                 next_no_indent = True
                 prev_kind = "break"
                 continue
@@ -1950,6 +2115,26 @@ def _build_typst_document_inner(
                     work_dir=work_dir,
                     spec=spec,
                 )
+                if img_expr and blk.figure_more_paths:
+                    # Side by side on a wide page; stacked, and small enough to share one page, on a narrow one
+                    n_img = 1 + len(blk.figure_more_paths[:7])
+                    cols = 2 if spec.text_width_mm >= 100 else 1
+                    g_spec = spec if cols > 1 else replace(spec, figure_max_height_mm=round(118.0 / min(n_img, 4), 1))
+                    group = []
+                    for zp in [blk.figure_zip_path, *blk.figure_more_paths[:7]]:
+                        more = _prepare_figure_image(
+                            fig_dict={},
+                            rich_block=replace(blk, figure_zip_path=zp),
+                            figures_root=None,
+                            epub_src=epub_src,
+                            work_dir=work_dir,
+                            spec=g_spec,
+                        )
+                        if more:
+                            group.append(more)
+                    if len(group) > 1:
+                        cells = ", ".join(re.sub(r"width: [\d.]+mm", "width: 100%", g.lstrip("#")) for g in group) if cols > 1 else ", ".join(g.lstrip("#") for g in group)
+                        img_expr = f"#grid(columns: {cols}, gutter: 3*mmu, align: center + horizon, {cells})"
                 cap_node = blk.figure_caption_node
                 cap_str = blk.figure_caption or (fig_meta.get("caption") if isinstance(fig_meta, dict) else "") or ""
                 if not cap_str and bparas:
@@ -1959,13 +2144,13 @@ def _build_typst_document_inner(
                     cap_str = ""
                     cap_node = None
 
-                lines.append("#v(3mm)")
-                lines.append("#block(width: 100%, breakable: false, inset: (y: 1.5mm))[")
+                lines.append("#v(3*mmu)")
+                lines.append("#block(width: 100%, breakable: false, inset: (y: 1.5*mmu))[")
                 lines.append(f"  {blk_anc}{start_m}")
                 if img_expr:
                     lines.append(f"  #align(center)[{img_expr}]")
                     if cap_str:
-                        lines.append("  #v(1.5mm)")
+                        lines.append("  #v(1.5*mmu)")
                 if cap_node is not None:
                     cap_typ = _render_inline_children(
                         cap_node, doc_path=dp, sheet=sheet, anchors=anchors, state=_InlineState(italic=True)
@@ -1982,7 +2167,7 @@ def _build_typst_document_inner(
                 else:
                     lines.append(f"  {end_m}")
                 lines.append("]")
-                lines.append("#v(3mm)")
+                lines.append("#v(3*mmu)")
                 next_no_indent = True
                 prev_kind = "figure"
                 seen_non_heading = True
@@ -2013,15 +2198,15 @@ def _build_typst_document_inner(
             )
             if opened_heading_rule_pending and not is_opener_heading and prev_kind == "heading" and not seen_non_heading:
                 opened_heading_rule_pending = False
-                lines.append("#v(1.2mm)")
+                lines.append("#v(1.2*mmu)")
                 if role == "chapter":
                     rule_expr = (
-                        "#align(center)[#line(length: 18mm, stroke: 0.6pt + luma(165))]"
+                        "#align(center)[#line(length: 18*mmu, stroke: 0.6pt + luma(165))]"
                         if opener_centered
-                        else "#line(length: 16mm, stroke: 0.6pt + luma(165))"
+                        else "#line(length: 16*mmu, stroke: 0.6pt + luma(165))"
                     )
                     lines.append(rule_expr)
-                    lines.append("#v(4.5mm)")
+                    lines.append("#v(4.5*mmu)")
 
             # Render inline content for text-bearing blocks (structured headings render their own children directly
             # so any referenced inline anchors are emitted exactly once).
@@ -2093,21 +2278,21 @@ def _build_typst_document_inner(
                         f'#block(width: 100%, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {round(spec.font_size_pt * 0.96, 2)}pt, tracking: 0.14em, fill: luma(85))[#smallcaps(all: true)[{rendered}]]]{end_m}]'
                     )
-                    lines.append("#v(3mm)")
-                    lines.append("#align(center)[#line(length: 18mm, stroke: 0.6pt + luma(160))]")
-                    lines.append("#v(4mm)")
+                    lines.append("#v(3*mmu)")
+                    lines.append("#align(center)[#line(length: 18*mmu, stroke: 0.6pt + luma(160))]")
+                    lines.append("#v(4*mmu)")
                 elif blk.kind == "heading":
                     lines.append(
                         f'#block(width: 100%, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {spec.heading_size_pt + 4.0}pt, weight: "semibold", hyphenate: false)[{rendered}]]{end_m}]'
                     )
-                    lines.append("#v(8mm)")
+                    lines.append("#v(8*mmu)")
                 else:
                     lines.append(
-                        f'#block(width: 100%, inset: (x: 10mm))[#set par(justify: false, first-line-indent: 0pt); '
+                        f'#block(width: 100%, inset: (x: 10*mmu))[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {round(spec.font_size_pt * 0.94, 2)}pt, style: "italic", fill: luma(52))[{rendered}]]{end_m}]'
                     )
-                    lines.append("#v(3mm)")
+                    lines.append("#v(3*mmu)")
                 prev_kind = blk.kind
                 continue
 
@@ -2116,7 +2301,7 @@ def _build_typst_document_inner(
                     f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                     f'{blk_anc}{start_m}#align(center)[#text(size: {spec.heading_size_pt + 2.0}pt, weight: "regular", tracking: 0.04em, fill: luma(42), hyphenate: false)[{rendered}]]{end_m}]'
                 )
-                lines.append("#v(4mm)")
+                lines.append("#v(4*mmu)")
                 prev_kind = blk.kind
                 continue
 
@@ -2127,22 +2312,22 @@ def _build_typst_document_inner(
                         f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {spec.heading_size_pt + 5.0}pt, weight: "semibold", hyphenate: false)[{rendered}]]{end_m}]'
                     )
-                    lines.append("#v(4mm)")
+                    lines.append("#v(4*mmu)")
                     prev_kind = blk.kind
                 elif "subtitle" in cls_low:
                     lines.append(
                         f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {spec.font_size_pt + 0.5}pt, tracking: 0.06em, fill: luma(60))[{rendered}]]{end_m}]'
                     )
-                    lines.append("#v(12mm)")
+                    lines.append("#v(12*mmu)")
                     prev_kind = blk.kind
                 elif "author" in cls_low:
                     if prev_kind != "title_author":
-                        lines.append("#v(4mm)")
-                        lines.append("#align(center)[#line(length: 20mm, stroke: 0.6pt + luma(155))]")
-                        lines.append("#v(5mm)")
+                        lines.append("#v(4*mmu)")
+                        lines.append("#align(center)[#line(length: 20*mmu, stroke: 0.6pt + luma(155))]")
+                        lines.append("#v(5*mmu)")
                     else:
-                        lines.append("#v(1.8mm)")
+                        lines.append("#v(1.8*mmu)")
                     lines.append(
                         f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {spec.font_size_pt + 2.5}pt, weight: "regular", fill: luma(34))[{rendered}]]{end_m}]'
@@ -2156,31 +2341,31 @@ def _build_typst_document_inner(
                         f'#block(width: 100%)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(center)[#text(size: {round(spec.font_size_pt * 0.86, 2)}pt, fill: luma(68))[{rendered}]]{end_m}]'
                     )
-                    lines.append("#v(2mm)")
+                    lines.append("#v(2*mmu)")
                     prev_kind = blk.kind
                 continue
 
             if role == "dedication":
                 lines.append(
-                    f'#block(width: 100%, inset: (x: 12mm))[#set par(justify: false, first-line-indent: 0pt); '
+                    f'#block(width: 100%, inset: (x: 12*mmu))[#set par(justify: false, first-line-indent: 0pt); '
                     f'{blk_anc}{start_m}#align(center)[#text(size: {spec.font_size_pt}pt, style: "italic", fill: luma(36))[{rendered}]]{end_m}]'
                 )
-                lines.append("#v(3mm)")
+                lines.append("#v(3*mmu)")
                 prev_kind = blk.kind
                 continue
 
             if role == "epigraph_page":
                 if blk.kind == "epigraph_source" or blk.align == "right":
                     lines.append(
-                        f'#block(width: 100%, inset: (x: 12mm))[#set par(justify: false, first-line-indent: 0pt); '
+                        f'#block(width: 100%, inset: (x: 12*mmu))[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align(right)[#text(size: {round(spec.font_size_pt * 0.90, 2)}pt, style: "normal", fill: luma(56))[{rendered}]]{end_m}]'
                     )
                 else:
                     lines.append(
-                        f'#block(width: 100%, inset: (x: 12mm))[#set par(justify: false, first-line-indent: 0pt); '
+                        f'#block(width: 100%, inset: (x: 12*mmu))[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#text(size: {spec.font_size_pt}pt, style: "italic", fill: luma(34))[{rendered}]{end_m}]'
                     )
-                    lines.append("#v(2.5mm)")
+                    lines.append("#v(2.5*mmu)")
                 prev_kind = blk.kind
                 continue
 
@@ -2197,42 +2382,47 @@ def _build_typst_document_inner(
             if blk.kind == "heading":
                 is_opener = not seen_non_heading and is_opener_heading
                 h_align = "center" if (blk.align == "center" and is_opener) else "left"
+                if blk.heading_role == "chapter_number" and h_align == "center":
+                    # Keep "ONE" on the same edge as the title it belongs to
+                    after = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
+                    if after is not None and after.kind == "heading" and after.align != "center":
+                        h_align = "left"
                 if is_opener and h_align == "center":
                     opener_centered = True
 
                 if struct_heading_inner is not None:
                     if not is_opener:
-                        lines.append("#v(6mm)")
+                        lines.append("#v(6*mmu)")
                     lines.append(
                         f"#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); "
                         f"{blk_anc}{start_m}{struct_heading_inner}{end_m}]"
                     )
-                    lines.append("#v(2.5mm)")
+                    lines.append("#v(2.5*mmu)")
                 elif blk.heading_role == "chapter_number":
                     if not is_opener:
-                        lines.append("#v(5mm)")
+                        lines.append("#v(5*mmu)")
                     lines.append(
                         f'#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align({h_align})[#text(size: {round(spec.font_size_pt * 0.92, 2)}pt, tracking: 0.14em, fill: luma(85))[#smallcaps(all: true)[{rendered}]]]{end_m}]'
                     )
-                    lines.append("#v(1.5mm)")
+                    lines.append("#v(1.5*mmu)")
                 elif blk.heading_level <= 1 or (is_opener and blk.heading_level == 2):
                     if not is_opener:
-                        lines.append("#v(6.5mm)")
+                        lines.append("#v(6.5*mmu)")
                     lines.append(
                         f'#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#align({h_align})[#text(size: {spec.heading_size_pt}pt, weight: "semibold", hyphenate: false)[{rendered}]]{end_m}]'
                     )
-                    lines.append("#v(2.5mm)")
+                    lines.append("#v(2.5*mmu)")
                 elif blk.heading_level == 2:
-                    lines.append("#v(6mm)")
+                    lines.append("#v(6*mmu)")
                     lines.append(
                         f'#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#text(size: {round(spec.font_size_pt + 2.5, 2)}pt, weight: "semibold", hyphenate: false)[{rendered}]{end_m}]'
                     )
-                    lines.append("#v(2mm)")
+                    lines.append("#v(2*mmu)")
                 elif blk.heading_level == 3:
-                    lines.append("#v(5mm)")
+                    lines.append("#v(5*mmu)")
                     # ALL-CAPS subheads look ultra-refined in tracked small-caps
                     h_inner = (
                         f"#text(tracking: 0.06em)[#smallcaps(all: true)[{rendered}]]"
@@ -2244,14 +2434,14 @@ def _build_typst_document_inner(
                         f'#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#text(size: {round(spec.font_size_pt + 1.0, 2)}pt, weight: "semibold"{h3_style}, hyphenate: false)[{h_inner}]{end_m}]'
                     )
-                    lines.append("#v(1.8mm)")
+                    lines.append("#v(1.8*mmu)")
                 else:
-                    lines.append("#v(4mm)")
+                    lines.append("#v(4*mmu)")
                     lines.append(
                         f'#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                         f'{blk_anc}{start_m}#text(size: {round(spec.font_size_pt + 0.2, 2)}pt, weight: "semibold", style: "italic", hyphenate: false)[{rendered}]{end_m}]'
                     )
-                    lines.append("#v(1.2mm)")
+                    lines.append("#v(1.2*mmu)")
                 next_no_indent = True
                 prev_kind = "heading"
                 continue
@@ -2260,11 +2450,11 @@ def _build_typst_document_inner(
 
             if blk.kind == "epigraph":
                 if prev_kind != "epigraph":
-                    lines.append("#v(3mm)")
+                    lines.append("#v(3*mmu)")
                 else:
-                    lines.append("#v(1.2mm)")
+                    lines.append("#v(1.2*mmu)")
                 lines.append(
-                    f'#block(width: 100%, inset: (left: 8.5mm, right: 7mm, y: 0.8mm))['
+                    f'#block(width: 100%, inset: (left: 8.5*mmu, right: 7*mmu, y: 0.8*mmu))['
                     f'#set par(justify: false, first-line-indent: 0pt, leading: {round(spec.leading_em * 0.92, 2)}em); '
                     f'#set text(size: {round(spec.font_size_pt * 0.92, 2)}pt, style: "italic", fill: luma(42)); '
                     f'{blk_anc}{start_m}{rendered}{end_m}]'
@@ -2272,26 +2462,26 @@ def _build_typst_document_inner(
                 # Look ahead: add bottom gap unless next block is another epigraph or epigraph_source
                 nxt = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
                 if not nxt or nxt.kind not in ("epigraph", "epigraph_source"):
-                    lines.append("#v(3.5mm)")
+                    lines.append("#v(3.5*mmu)")
                 next_no_indent = True
                 prev_kind = "epigraph"
                 continue
 
             if blk.kind == "epigraph_source":
-                right_ins = "7mm" if prev_kind in ("epigraph", "blockquote") else "0mm"
+                right_ins = "7*mmu" if prev_kind in ("epigraph", "blockquote") else "0*mmu"
                 lines.append(
-                    f'#block(width: 100%, inset: (left: 12mm, right: {right_ins}, top: 0.5mm, bottom: 1.5mm))['
+                    f'#block(width: 100%, inset: (left: 12*mmu, right: {right_ins}, top: 0.5*mmu, bottom: 1.5*mmu))['
                     f'#set par(justify: false, first-line-indent: 0pt); '
                     f'{blk_anc}{start_m}#align(right)[#text(size: {round(spec.font_size_pt * 0.90, 2)}pt, fill: luma(58))[{rendered}]]{end_m}]'
                 )
-                lines.append("#v(3mm)")
+                lines.append("#v(3*mmu)")
                 next_no_indent = True
                 prev_kind = "epigraph_source"
                 continue
 
             if blk.kind == "blockquote":
                 if prev_kind != "blockquote":
-                    lines.append("#v(2.8mm)")
+                    lines.append("#v(2.8*mmu)")
                 q_style = f'size: {round(spec.font_size_pt * 0.94, 2)}pt, fill: luma(34)'
                 if blk.is_italic_block:
                     q_style += ', style: "italic"'
@@ -2306,53 +2496,56 @@ def _build_typst_document_inner(
                     else f'first-line-indent: {"0pt" if (blk.no_indent or prev_kind != "blockquote") else "1.1em"}'
                 )
                 lines.append(
-                    f'#block(width: 100%, inset: (left: 7.5mm, right: 5.5mm, y: 1.0mm){box_extra})['
+                    f'#block(width: 100%, inset: (left: 7.5*mmu, right: 5.5*mmu, y: 1.0*mmu){box_extra})['
                     f'#set par({q_indent}); '
                     f'#set text({q_style}); '
                     f'{blk_anc}{start_m}{rendered}{end_m}]'
                 )
                 nxt = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
                 if not nxt or nxt.kind not in ("blockquote", "epigraph_source"):
-                    lines.append("#v(2.8mm)")
+                    lines.append("#v(2.8*mmu)")
                 next_no_indent = True
                 prev_kind = "blockquote"
                 continue
 
             if blk.kind == "verse":
                 if prev_kind != "verse":
-                    lines.append("#v(2.8mm)")
+                    lines.append("#v(2.8*mmu)")
                 lines.append(
-                    f'#block(width: 100%, inset: (left: 9mm, right: 4mm, y: 0.8mm))['
+                    f'#block(width: 100%, inset: (left: 9*mmu, right: 4*mmu, y: 0.8*mmu))['
                     f'#set par(justify: false, first-line-indent: 0pt, leading: {round(spec.leading_em * 0.92, 2)}em); '
                     f'#set text(size: {round(spec.font_size_pt * 0.94, 2)}pt, fill: luma(34)); '
                     f'{blk_anc}{start_m}{rendered}{end_m}]'
                 )
                 nxt = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
                 if not nxt or nxt.kind != "verse":
-                    lines.append("#v(2.8mm)")
+                    lines.append("#v(2.8*mmu)")
                 next_no_indent = True
                 prev_kind = "verse"
                 continue
 
             if blk.kind == "code":
-                lines.append("#v(2.5mm)")
+                lines.append("#v(2.5*mmu)")
                 lines.append(
-                    f'#block(width: 100%, inset: 3mm, fill: luma(247), stroke: 0.4pt + luma(205), radius: 1.5pt)['
+                    f'#block(width: 100%, inset: 3*mmu, fill: luma(247), stroke: 0.4pt + luma(205), radius: 1.5pt)['
                     f'#set par(justify: false, first-line-indent: 0pt, leading: 0.55em); '
                     f'#set text(font: "DejaVu Sans Mono", size: {round(spec.font_size_pt * 0.78, 2)}pt); '
                     f'{blk_anc}{start_m}{rendered}{end_m}]'
                 )
-                lines.append("#v(2.5mm)")
+                lines.append("#v(2.5*mmu)")
                 next_no_indent = True
                 prev_kind = "code"
                 continue
 
             if blk.kind == "list_item":
                 if prev_kind != "list_item":
-                    lines.append("#v(2.5mm)")
+                    lines.append("#v(2.5*mmu)")
                 left_mm = 6.5 + blk.list_depth * 5.0
                 marker = _typst_escape(blk.list_marker)
-                marker_box = f"#h(-4.8mm);#box(width: 4.8mm)[#text(fill: luma(70))[{marker}];];" if marker else ""
+                # Room for the marker itself: on a small page the scaled gap would be narrower than "1."
+                marker_w = round(max(4.8 * spec.unit_mm, spec.font_size_pt * 0.3528 * 1.08), 2)
+                left_mm = round(left_mm * spec.unit_mm + max(0.0, marker_w - 4.8 * spec.unit_mm), 2)
+                marker_box = f"#h(-{marker_w}mm);#box(width: {marker_w}mm)[#text(fill: luma(70))[{marker}];];" if marker else ""
                 lines.append(
                     f'#block(width: 100%, inset: (left: {left_mm}mm), spacing: 0.55em)['
                     f'#set par(first-line-indent: 0pt); '
@@ -2360,7 +2553,7 @@ def _build_typst_document_inner(
                 )
                 nxt = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
                 if not nxt or nxt.kind != "list_item":
-                    lines.append("#v(2.8mm)")
+                    lines.append("#v(2.8*mmu)")
                 next_no_indent = True
                 prev_kind = "list_item"
                 continue
@@ -2370,7 +2563,7 @@ def _build_typst_document_inner(
             if nxt_blk and nxt_blk.kind == "table" and len(blk.match_text) <= 220 and (
                 blk.extra_top_space or re.match(r"^table\s*[\dA-Za-z.\-:]+", blk.match_text, re.I)
             ):
-                lines.append("#v(3.5mm)")
+                lines.append("#v(3.5*mmu)")
                 lines.append(
                     f'#block(width: 100%, sticky: true, breakable: false)[#set par(justify: false, first-line-indent: 0pt); '
                     f'{blk_anc}{start_m}#text(size: {round(spec.font_size_pt * 0.88, 2)}pt, weight: "semibold", fill: luma(34))[{rendered}]{end_m}]'
@@ -2381,22 +2574,34 @@ def _build_typst_document_inner(
 
             if prev_kind == "table" and len(blk.match_text) <= 220 and re.match(r"^(?:source|note)s?:", blk.match_text, re.I):
                 lines.append(
-                    f'#block(width: 100%, inset: (top: 0pt, bottom: 2mm))[#set par(justify: false, first-line-indent: 0pt); '
+                    f'#block(width: 100%, inset: (top: 0pt, bottom: 2*mmu))[#set par(justify: false, first-line-indent: 0pt); '
                     f'{blk_anc}{start_m}#text(size: {round(spec.font_size_pt * 0.80, 2)}pt, fill: luma(78))[{rendered}]{end_m}]'
                 )
-                lines.append("#v(2mm)")
+                lines.append("#v(2*mmu)")
                 next_no_indent = True
                 prev_kind = "table_source"
                 continue
 
+            if prev_kind == "figure" and _CLS_CAPTION_RE.search(blk.css_classes):
+                lines.append(
+                    f'#block(width: 100%, breakable: false, inset: (x: 4*mmu))[#set par(justify: false, first-line-indent: 0pt); '
+                    f'{blk_anc}{start_m}#align(center)[#text(size: {round(spec.font_size_pt - 1.5, 2)}pt, fill: luma(76))[{rendered}]]{end_m}]'
+                )
+                lines.append("#v(4.5*mmu)")
+                next_no_indent = True
+                prev_kind = "figure_caption"
+                continue
+
             if blk.extra_top_space and prev_kind == "paragraph":
-                lines.append("#v(2.8mm)")
+                lines.append("#v(2.8*mmu)")
 
             if blk.in_box:
                 if prev_kind != "box_para":
-                    lines.append("#v(2.8mm)")
+                    lines.append("#v(2.8*mmu)")
+                nxt = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
+                joins = (", above: 0pt" if prev_kind == "box_para" else "") + (", below: 0pt" if nxt and nxt.in_box else "")
                 lines.append(
-                    f'#block(width: 100%, inset: (left: 4.5mm, right: 4.5mm, y: 1.6mm), '
+                    f'#block(width: 100%{joins}, inset: (left: 4.5*mmu, right: 4.5*mmu, y: 1.6*mmu), '
                     f'stroke: (left: 0.9pt + luma(165)), fill: luma(249))['
                     f'#set par(first-line-indent: {"0pt" if (blk.no_indent or prev_kind != "box_para") else "1.1em"}); '
                     f'#set text(size: {round(spec.font_size_pt * 0.93, 2)}pt); '
@@ -2404,7 +2609,7 @@ def _build_typst_document_inner(
                 )
                 nxt = aligned[idx_ab + 1].block if idx_ab + 1 < len(aligned) else None
                 if not nxt or not nxt.in_box:
-                    lines.append("#v(2.8mm)")
+                    lines.append("#v(2.8*mmu)")
                 next_no_indent = True
                 prev_kind = "box_para"
                 continue
@@ -2676,6 +2881,7 @@ def typeset_book_to_pdf(
     author: str = "",
     subtitle: str = "",
     device_model: str = "paper_pro",
+    text_size: str = "standard",
     out_pdf_path: Path,
     out_map_path: Path | None = None,
     figures_root: Path | None = None,
@@ -2701,7 +2907,7 @@ def typeset_book_to_pdf(
         )
     typst_prefix, typst_backend = resolved
 
-    spec = spec_for_model(device_model)
+    spec = spec_for_model(device_model).with_text_size(text_size)
     out_pdf_path.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="loam-rm-typst-") as tmp_str:
@@ -2721,10 +2927,7 @@ def typeset_book_to_pdf(
 
         tmp_pdf = out_pdf_path.with_suffix(".pdf.tmp")
         try:
-            _run_typst(
-                [*typst_prefix, "compile", "--format", "pdf", "--root", str(work_dir), str(typ_file), str(tmp_pdf)],
-                stage="compile",
-            )
+            _compile_typst(typst_prefix, typst_backend, typ_file, tmp_pdf)
         except Exception:
             tmp_pdf.unlink(missing_ok=True)
             raise

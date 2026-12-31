@@ -81,7 +81,7 @@ Available on both `persona` and `engineer` lanes (`tools/remarkable_mcp.py`), pl
 | `remarkable_read` | Read a document or notebook: highlights with colors, typed text, transcribed handwriting, optional underlying PDF text (`include_text`), `only_annotated` filter, and rendered page images |
 | `remarkable_annotations` | Return every highlight, typed note, margin note, inserted page, and page tag across a whole document without fetching full page text |
 | `remarkable_export` | Export a document or notebook into your vault or private path as `pdf` (annotated), `png` (rendered pages), `markdown` (notes), or `original` (source file) |
-| `remarkable_upload` | Upload a `.pdf` or `.epub` (vault-relative or local path) into a tablet folder; auto-typesets EPUBs unless `typeset: false`, with optional `sync_to_vault` |
+| `remarkable_upload` | Upload a `.pdf` or `.epub` (vault-relative or local path) into a tablet folder; auto-typesets EPUBs for `device` unless `typeset: false`, with optional `sync_to_vault` |
 | `remarkable_mkdir` | Create a folder (and missing parent folders) on the tablet |
 | `remarkable_rename` | Rename a document or folder |
 | `remarkable_move` | Move a document or folder to another folder — including restoring an item from Trash |
@@ -116,9 +116,10 @@ When this plugin is running, Loam advertises `remarkable.sync` **version 2** ove
 
 - `GET /service/status` — service version (`2`), pairing state, device model, `revision`, pause state, and Typst availability.
 - `POST /service/consumers/register` — register a `consumer` ID, optional loopback `callback_url` for push wakeups, and optional `claim_external_ids` for migrating existing records.
+- **More than one tablet:** `status.devices` lists the owner's tablets (`id`, `name`, `short_name`, `text_size`). `send`, `place`, `move`, `remove` and `sync` take an optional `device`; each tablet's copy is its own document in the list, told apart by `device_model`. Without `device`, `send` uses the first tablet and the others act on every copy. `folder` and `finished_folder` stay plain (`Loam`, `Loam/Finished`); the plugin adds the tablet's own folder. `send` also takes `place: {para_id, updated_at}` to open at.
 - `POST /service/documents/prepare` — dry-run typeset an EPUB or map a PDF with an optional `anchor_map`.
 - `POST /service/documents/send` — send a file into a tablet folder (optionally async with an `anchor_map` of paragraph/sentence IDs so returned highlights map straight back to the caller's anchors).
-- `GET /service/documents?consumer=<id>` & `GET /service/documents/<external_id>?consumer=<id>` — pull managed document status, reading `place`, `annotations_revision`, and extracted `annotations` (each carrying a stable `external_id` for idempotent deduplication).
+- `GET /service/documents?consumer=<id>` & `GET /service/documents/<external_id>?consumer=<id>` — pull managed document status, reading `place`, `annotations_revision`, and extracted `annotations` (each carrying a stable `external_id` for idempotent deduplication). The tablet saves one piece per printed line; with an `anchor_map`, pieces that run on are returned as one highlight under the first piece's `external_id`, with the others in `joined_ids`.
 - `POST /service/documents/<external_id>/anchors` — attach or update an `anchor_map` for a tracked document.
 - `POST /service/documents/<external_id>/place` — push a new reading place (`page` or `para_id`).
 - `POST /service/documents/<external_id>/move` — move a tracked document (e.g., to a finished folder).
